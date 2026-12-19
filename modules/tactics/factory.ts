@@ -1,0 +1,397 @@
+import { freePad } from './airfields.js'
+import type { Actor, GameWorld, Point, ReadActor } from './model.js'
+import { facing, position, terrainSpeed, stop, same } from './model.js'
+import {
+  surface,
+  emitUnit,
+  findExit,
+  level,
+  occupiedCells,
+  pointKey,
+  ring,
+  service,
+  spec,
+  startMining,
+  tagged,
+} from './base.js'
+import { driveable, footprint } from './foundation.js'
+import type { Size } from './foundation.js'
+
+type Door = { spawn: Point; target: Point | null; pad?: number }
+
+function airExit(w: GameWorld, factory: ReadActor, type: string): Door | undefined {
+  const box = spec(w, factory),
+    origin = position(factory)
+  if (tagged(w.rules, type, 'airport-bound')) {
+    const slot = freePad(w, factory)
+    return slot ? { spawn: slot.at, pad: slot.index, target: null } : undefined
+  }
+  // The roof and the ground door are independent movement layers.
+  const air = occupiedCells(w, 0, true)
+  const top = { x: origin.x + Math.floor(box.width / 2), y: origin.y + Math.floor(box.height / 2) }
+  // Jump infantry can stand in front of the barracks for the launch.
+  // A full ground perimeter must not block their independent air exit.
+  let doorstep: Point | undefined
+  if (w.rules.strategy!.products[type]!.group === 'infantry') {
+    const ground = occupiedCells(w)
+    const door = box.exit
+    const front = door
+      ? { x: origin.x + door.x + door.dx, y: origin.y + door.y + door.dy }
+      : { x: top.x, y: origin.y + box.height }
+    doorstep = [front, ...ring(origin, box.width, box.height)].find(
+      (p) =>
+        terrainSpeed(surface(w), 'foot', p) &&
+        terrainSpeed(surface(w), 'air', p) &&
+        !air.has(pointKey(w, p)) &&
+        !ground.has(pointKey(w, p)),
+    )
+  }
+  const spawn =
+    doorstep ??
+    [top, ...footprint(origin, box)].find(
+      (p) => terrainSpeed(surface(w), 'air', p) && !air.has(pointKey(w, p)),
+    ) ??
+    findExit(w, origin, type, box, 1)
+  if (!spawn) return
+  // Clear the roof for subsequent deliveries even without a rally point.
+  // A mobile flyer can still be redirected during its vertical takeoff.
+  const rally = factory.parts.service?.rally
+  const forward = { x: origin.x + box.width, y: top.y }
+  const target =
+    rally && terrainSpeed(surface(w), 'air', rally)
+      ? null
+      : ([forward, ...ring(origin, box.width, box.height)].find(
+          (p) => !same(p, spawn) && terrainSpeed(surface(w), 'air', p) && !air.has(pointKey(w, p)),
+        ) ?? null)
+  return { spawn, target }
+}
+
+// Moving aside is a normal one-step movement. Only commit it if all
+// blockers can move. No stacking, teleporting or moving a deployed unit.
+// Find an entire chain before assigning moves. Only the initial blocker may
+// be hostile. Search orthogonally so no order cuts through an occupied corner.
+function pushLine(w: GameWorld, first: Actor, owner: number, avoid: Set<number>) {
+  const occupied = occupiedCells(w),
+    units = new Map<number, Actor>()
+  for (const e of w.entities()) {
+    if (w.rules.units[e.type]!.movement === 'air' || service(e).lift) continue
+    const p = pointKey(w, position(e))
+    if (spec(w, e).group === 'vehicle') units.set(p, e)
+    if (e.parts.motor.next) avoid.add(pointKey(w, e.parts.motor.next))
+  }
+  const q = [first],
+    parent = new Map<Actor, Actor>(),
+    seen = new Set([first])
+  for (const e of q) {
+    const from = position(e),
+      move = w.rules.units[e.type]!.movement
+    for (const p of ring(from)) {
+      if (p.x !== from.x && p.y !== from.y) continue
+      const k = pointKey(w, p)
+      if (
+        avoid.has(k) ||
+        !terrainSpeed(surface(w), move, p) ||
+        Math.abs(level(surface(w), p) - level(surface(w), from)) > 1
+      )
+        continue
+      if (!occupied.has(k)) {
+        const orders: { actor: Actor; to: Point }[] = []
+        let to = p
+        for (let actor: Actor | undefined = e; actor; actor = parent.get(actor)) {
+          orders.push({ actor, to })
+          to = { ...position(actor) }
+        }
+        return orders
+      }
+      const other = units.get(k)
+      if (!other || other.owner !== owner || seen.has(other)) continue
+      const s = service(other)
+      if (
+        !w.rules.units[other.type]!.speed ||
+        s.deployed ||
+        s.frozenUntil > w.tick ||
+        s.disabledUntil > w.tick ||
+        s.mission?.kind === 'exit' ||
+        s.mission?.kind === 'service' ||
+        other.parts.motor.next
+      )
+        continue
+      parent.set(other, e)
+      seen.add(other)
+      q.push(other)
+    }
+  }
+  return undefined
+}
+function clearDoor(w: GameWorld, origin: Point, box: Size, out: Point, owner: number) {
+  const unavailable = new Set<number>([pointKey(w, out)])
+  const orders: { actor: Actor; to: Point }[] = []
+  let moving = false
+  for (const e of w.entities()) {
+    const unit = w.rules.units[e.type]!
+    if (unit.movement === 'air' || service(e).lift || !same(position(e), out)) continue
+    const s = service(e)
+    if (!e.owner || !unit.speed || s.deployed || s.disabledUntil > w.tick || s.frozenUntil > w.tick)
+      return false
+    if (e.parts.order.kind === 'move' && !same(e.parts.order.destination, out) && s.blocked < 2) {
+      moving = true
+      continue
+    }
+    if (s.mission?.kind === 'service' || s.mission?.kind === 'exit') return false
+    const to = clearance(w, out, origin, box, unit.movement, unavailable)
+    if (!to) {
+      const chain = pushLine(w, e, owner, unavailable)
+      if (!chain) return false
+      for (const order of chain) {
+        orders.push(order)
+        unavailable.add(pointKey(w, order.to))
+      }
+      continue
+    }
+    unavailable.add(pointKey(w, to))
+    orders.push({ actor: e, to })
+  }
+  for (const { actor, to } of orders) {
+    stop(actor)
+    const s = service(actor)
+    s.blocked = 0
+    if (s.mission) s.yielding = true
+    actor.parts.order = { kind: 'move', destination: to }
+  }
+  return moving || orders.length > 0
+}
+
+// Check the whole ramp and the first exterior cell before materialising a unit.
+function release(w: GameWorld, factory: ReadActor, type: string): Door | 'clearing' | undefined {
+  if ((factory.parts.service!.gate?.end ?? 0) > w.tick) return
+  const box = spec(w, factory),
+    origin = position(factory),
+    door = box.exit
+  const speed = w.rules.units[type]!.movement,
+    unit = w.rules.strategy!.products[type]!
+  if (speed === 'air') return airExit(w, factory, type)
+  if (!door) {
+    const spawn = findExit(w, origin, type, box, unit.group === 'infantry' ? 1 : 2)
+    return spawn ? { spawn, target: clearance(w, spawn, origin, box, speed) } : undefined
+  }
+  const inside = (p: Point) =>
+    p.x >= origin.x && p.x < origin.x + box.width && p.y >= origin.y && p.y < origin.y + box.height
+  const at = { x: origin.x + door.x, y: origin.y + door.y }
+  const traffic = occupiedCells(w, factory.id)
+  for (const e of w.entities()) {
+    if (w.rules.units[e.type]!.movement === 'air') continue
+    const p = e.parts.motor.next
+    if (p) traffic.add(pointKey(w, p))
+    const departure = e.parts.service?.mission
+    if (departure?.kind === 'exit') traffic.add(pointKey(w, departure.target))
+  }
+  const allowed = (p: Point) => !!terrainSpeed(surface(w), speed, p) && !traffic.has(pointKey(w, p))
+  const ahead = (p: Point) => ({ x: p.x + door.dx, y: p.y + door.dy })
+  const ramp = unit.group === 'vehicle' && driveable(origin, box, at)
+  let out = at
+  while (inside(out)) {
+    if (ramp && (!allowed(out) || !driveable(origin, box, out))) return
+    out = ahead(out)
+  }
+  const passable = (p: Point) =>
+    allowed(p) && Math.abs(level(surface(w), p) - level(surface(w), origin)) <= 1
+  if (unit.group === 'infantry' && box.producers.includes('infantry')) {
+    const exits = [out, ...ring(origin, box.width, box.height)].filter(passable)
+    for (const target of exits) {
+      const spawn = {
+        x: Math.max(origin.x, Math.min(origin.x + box.width - 1, target.x)),
+        y: Math.max(origin.y, Math.min(origin.y + box.height - 1, target.y)),
+      }
+      if (!allowed(spawn)) continue
+      if (!same(out, target)) return { spawn, target }
+      const next = passable(ahead(out)) ? ahead(out) : clearance(w, target, origin, box, speed, traffic)
+      return { spawn, target: next ?? target }
+    }
+    return
+  }
+  if (!passable(out)) {
+    if (ramp) {
+      if (terrainSpeed(surface(w), speed, out) && clearDoor(w, origin, box, out, factory.owner))
+        return 'clearing'
+      if (
+        [...w.entities()].some(
+          (u) =>
+            w.rules.units[u.type]!.speed &&
+            w.rules.units[u.type]!.movement !== 'air' &&
+            same(position(u), out) &&
+            !service(u).lift,
+        )
+      )
+        return
+      // A solid obstruction may close the middle of a wide gate. The
+      // adjacent lanes still use the factory's own driveable apron.
+      const sides = [-1, 1]
+        .map((sign) => ({ x: out.x + sign * door.dy, y: out.y + sign * door.dx }))
+        .filter(
+          (p) =>
+            allowed({ x: p.x - door.dx, y: p.y - door.dy }) &&
+            driveable(origin, box, { x: p.x - door.dx, y: p.y - door.dy }),
+        )
+      const side = sides.find(passable)
+      if (side) return { spawn: at, target: side }
+      if (
+        sides.some(
+          (p) => terrainSpeed(surface(w), speed, p) && clearDoor(w, origin, box, p, factory.owner),
+        )
+      )
+        return 'clearing'
+      return
+    }
+    // A one-cell pocket is a valid barracks exit, even with no second step.
+    const other = [...ring(origin, box.width, box.height)]
+      .filter(passable)
+      .sort(
+        (a, b) =>
+          Math.abs(a.x - out.x) + Math.abs(a.y - out.y) - Math.abs(b.x - out.x) - Math.abs(b.y - out.y),
+      )[0]
+    if (!other) return
+    return { spawn: other, target: clearance(w, other, origin, box, speed) }
+  }
+  const front = ahead(out)
+  const room = passable(front) && Math.abs(level(surface(w), front) - level(surface(w), out)) <= 1
+  if (ramp) return { spawn: at, target: room ? front : out }
+  return { spawn: out, target: room ? front : clearance(w, out, origin, box, speed) }
+}
+function clearance(
+  w: GameWorld,
+  spawn: Point,
+  origin: Point,
+  box: { width: number; height: number },
+  speed: string,
+  avoid?: ReadonlySet<number>,
+) {
+  const blocked = occupiedCells(w)
+  for (const cell of footprint(origin, box)) blocked.add(pointKey(w, cell))
+  // Prefer an outward orthogonal step before trying the two sides.
+  const score = (p: Point) =>
+    Math.abs(2 * (p.x - origin.x) - box.width + 1) + Math.abs(2 * (p.y - origin.y) - box.height + 1)
+  return (
+    [...ring(spawn)]
+      .filter(
+        (p) =>
+          (p.x === spawn.x || p.y === spawn.y) &&
+          terrainSpeed(surface(w), speed, p) &&
+          !blocked.has(pointKey(w, p)) &&
+          !avoid?.has(pointKey(w, p)) &&
+          Math.abs(level(surface(w), p) - level(surface(w), spawn)) <= 1,
+      )
+      .sort((a, b) => score(b) - score(a))[0] ?? null
+  )
+}
+export function deliver(w: GameWorld, factory: ReadActor, type: string) {
+  const door = release(w, factory, type)
+  if (!door || door === 'clearing') return door
+  const e = emitUnit(w, factory.owner, type, door.spawn)
+  const s = service(e)
+  s.factory = factory.id
+  if (door.pad !== undefined) {
+    s.pad = door.pad
+    s.parked = true
+  }
+  const duration = spec(w, factory).gateTime
+  if (duration) {
+    const air = w.rules.units[type]!.movement === 'air'
+    service(w.get(factory.id)!).gate = { start: w.tick, end: w.tick + duration, air }
+  }
+  // A flyer starts on the launch pad even when the building has no roof
+  // animation. Neither the pad nor the climb reserves a ground exit.
+  if (door.pad === undefined && w.rules.units[type]!.movement === 'air') {
+    s.parked = true
+    s.takeoff = {
+      start: w.tick,
+      climb: w.tick + 4,
+      end: w.tick + Math.max(10, Math.ceil((duration ?? 0) * 0.4)),
+    }
+  }
+  const set = factory.parts.service!.rally
+  const rally = set && terrainSpeed(surface(w), w.rules.units[type]!.movement, set) ? { ...set } : null
+  if (door.target) {
+    // Units spawn already pointing out of the factory.
+    s.facing = facing(door.spawn, door.target)
+    s.mission = { kind: 'exit', target: door.target, rally }
+    e.parts.order = { kind: 'move', destination: door.target }
+  } else if (rally && door.pad === undefined && !tagged(w.rules, type, 'miner'))
+    e.parts.order = { kind: 'move', destination: rally }
+  return e
+}
+export function onRamp(w: GameWorld, e: Actor) {
+  const s = service(e)
+  if (s.mission?.kind !== 'exit' || w.rules.units[e.type]!.movement === 'air') return false
+  const building = w.get(s.factory)
+  if (!building) return false
+  const box = spec(w, building)
+  if (box.producers.includes('infantry') && spec(w, e).group === 'infantry') {
+    const p = position(e),
+      at = position(building)
+    return p.x >= at.x && p.x < at.x + box.width && p.y >= at.y && p.y < at.y + box.height
+  }
+  return box.producers.includes('vehicle') && driveable(position(building), box, position(e))
+}
+export function finishDeparture(w: GameWorld, e: Actor) {
+  const s = service(e),
+    m = s.mission
+  if (m?.kind !== 'exit') return
+  if (e.parts.order.kind === 'move' && s.blocked < 4 && !same(position(e), m.target)) return
+  if (onRamp(w, e)) {
+    // A unit arriving at the door after delivery must not trap the
+    // vehicle indefinitely or create a path through another side.
+    const base = w.get(s.factory)!,
+      box = spec(w, base),
+      p = position(base),
+      door = box.exit!
+    if (box.producers.includes('infantry')) {
+      const exit = findExit(w, p, e.type, box, 1)
+      if (exit) {
+        s.blocked = 0
+        m.target = exit
+        e.parts.order = { kind: 'move', destination: exit }
+      }
+      return
+    }
+    const out = { x: p.x + door.x, y: p.y + door.y }
+    while (out.x >= p.x && out.x < p.x + box.width && out.y >= p.y && out.y < p.y + box.height) {
+      out.x += door.dx
+      out.y += door.dy
+    }
+    const blocked = occupiedCells(w, base.id)
+    if (blocked.has(pointKey(w, out)) && !clearDoor(w, p, box, out, base.owner)) {
+      for (const sign of [-1, 1]) {
+        const side = { x: out.x + sign * door.dy, y: out.y + sign * door.dx }
+        if (!terrainSpeed(surface(w), w.rules.units[e.type]!.movement, side)) continue
+        if (!blocked.has(pointKey(w, side)) || clearDoor(w, p, box, side, base.owner)) {
+          Object.assign(out, side)
+          break
+        }
+      }
+    }
+    s.blocked = 0
+    m.target = out
+    e.parts.order = { kind: 'move', destination: out }
+    return
+  }
+  stop(e)
+  s.mission = null
+  s.blocked = 0
+  if (tagged(w.rules, e.type, 'miner')) startMining(e)
+  else if (m.rally && !same(position(e), m.rally)) e.parts.order = { kind: 'move', destination: m.rally }
+}
+export function leaveDepot(w: GameWorld, e: Actor, b: Actor) {
+  const origin = position(b),
+    box = spec(w, b),
+    movement = w.rules.units[e.type]!.movement
+  const front = { x: origin.x + box.width, y: position(e).y }
+  const cells = [front, { ...front, y: front.y - 1 }, { ...front, y: front.y + 1 }].filter(
+    (at) =>
+      terrainSpeed(surface(w), movement, at) &&
+      Math.abs(level(surface(w), at) - level(surface(w), origin)) <= 1,
+  )
+  const blocked = occupiedCells(w, e.id)
+  const clear = cells.find((p) => !blocked.has(pointKey(w, p)))
+  if (!clear && cells.some((p) => clearDoor(w, origin, box, p, b.owner))) return null
+  return clear
+}

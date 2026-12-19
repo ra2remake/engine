@@ -1,0 +1,115 @@
+import type { Point, ReadRules } from './model.js'
+import type { Product, Lane } from './strategy.js'
+
+export type Size = Pick<Product, 'width' | 'height'>
+type Foundation = Size & Pick<Product, 'adjacent'>
+
+export function unitLane(d: { producers: readonly Lane[] }) {
+  return d.producers.find((lane) => lane !== 'structure' && lane !== 'defense')
+}
+
+export function* footprint(at: Point, size: Size) {
+  for (let y = at.y; y < at.y + size.height; y++)
+    for (let x = at.x; x < at.x + size.width; x++) yield { x, y }
+}
+
+// Grid origins identify the rear tile. Even foundations put the pointer on
+// the first of the two centre tiles, the same choice on screen and on click.
+export function siteOrigin(cursor: Point, d: Size): Point {
+  return { x: cursor.x - Math.floor((d.width - 1) / 2), y: cursor.y - Math.floor((d.height - 1) / 2) }
+}
+export function withinBase(at: Point, d: Foundation, anchor: Point, other: Size) {
+  const dx = Math.max(0, at.x - anchor.x - other.width + 1, anchor.x - at.x - d.width + 1)
+  const dy = Math.max(0, at.y - anchor.y - other.height + 1, anchor.y - at.y - d.height + 1)
+  return Math.max(dx, dy) <= d.adjacent + 1
+}
+
+type Terrain = Pick<ReadRules['map'], 'tiles' | 'width'> & {
+  levels: readonly string[] | undefined
+  terrain: ReadRules['terrain']
+}
+// Construction always uses the full rectangle, even on a driveable apron.
+// The caller supplies the occupied cells it is authorized to know.
+export function siteClear(
+  map: Terrain,
+  d: Size,
+  move: string,
+  at: Point,
+  blocked: Pick<ReadonlySet<number>, 'has'>,
+  visible?: Pick<ReadonlySet<number>, 'has'>,
+) {
+  if (at.x < 0 || at.y < 0 || at.x + d.width > map.width || at.y + d.height > map.tiles.length)
+    return false
+  const z = map.levels?.[at.y]?.[at.x]
+  for (const p of footprint(at, d)) {
+    const k = p.x + p.y * map.width,
+      cell = map.tiles[p.y]?.[p.x]
+    if (
+      !cell ||
+      !map.terrain[cell]?.[move] ||
+      blocked.has(k) ||
+      (visible && !visible.has(k)) ||
+      map.levels?.[p.y]?.[p.x] !== z
+    )
+      return false
+  }
+  return true
+}
+// Prefer the middle of the repair platform. On a fully solid foundation
+// the service slot must still be reachable from its front edge.
+export function repairBay(at: Point, d: Size & Pick<Product, 'solidRows'>): Point {
+  return {
+    x: at.x + Math.min(d.width - 1, Math.max(d.solidRows, Math.floor(d.width / 2))),
+    y: at.y + Math.floor(d.height / 2),
+  }
+}
+export function driveable(at: Point, d: Size & Pick<Product, 'solidRows'>, cell: Point) {
+  return (
+    cell.x >= at.x + d.solidRows && cell.x < at.x + d.width && cell.y >= at.y && cell.y < at.y + d.height
+  )
+}
+export const building = (p: Pick<Product, 'group'>) =>
+  p.group === 'structure' || p.group === 'defense' || p.group === 'civilian'
+export function* ring(p: Point, width = 1, height = 1, radius = 1): Generator<Point> {
+  const left = p.x - radius,
+    right = p.x + width - 1 + radius,
+    top = p.y - radius,
+    bottom = p.y + height - 1 + radius
+  for (let x = left; x <= right; x++) yield { x, y: bottom }
+  for (let y = bottom - 1; y > top; y--) {
+    yield { x: right, y }
+    yield { x: left, y }
+  }
+  for (let x = right; x >= left; x--) yield { x, y: top }
+}
+
+// Adjacent cells in N, E, S, W order.
+export const neighbors = [
+  [0, -1],
+  [1, 0],
+  [0, 1],
+  [-1, 0],
+] as const
+// Used by both the simulation and the local placement preview. The latter
+// only passes known obstacles and cannot authorize a placement on its own.
+export function wallLine(
+  p: Point,
+  range: number,
+  linked: (at: Point) => boolean,
+  clear: (at: Point) => boolean,
+) {
+  const result: Point[] = []
+  for (const [dx, dy] of neighbors) {
+    const span: Point[] = []
+    for (let length = 1; length <= range; length++) {
+      const at = { x: p.x + dx * length, y: p.y + dy * length }
+      if (linked(at)) {
+        result.push(...span)
+        break
+      }
+      if (!clear(at)) break
+      span.push(at)
+    }
+  }
+  return result
+}

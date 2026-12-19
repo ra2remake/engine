@@ -1,0 +1,256 @@
+import type { GameWorld, Tactics, Point, ReadActor, ReadRules } from './model.js'
+import { allied } from './model.js'
+import { center } from './base.js'
+
+import type { System } from '../../packages/simulation/world.js'
+
+export function exploredCell(words: readonly number[] | undefined, key: number) {
+  return !!(words && words[key >>> 5]! & (1 << (key & 31)))
+}
+
+function orderedCells(words: Uint32Array | readonly number[]) {
+  const sorted: number[] = []
+  for (let i = 0; i < words.length; i++) {
+    for (let bits = words[i]!; bits; bits &= bits - 1) sorted.push(i * 32 + 31 - Math.clz32(bits & -bits))
+  }
+  return sorted
+}
+
+function publicLauncher(rules: ReadRules, e: ReadActor) {
+  return !!e.owner &&
+    e.parts.service?.buildUntil === undefined &&
+    !!rules.strategy &&
+    rules.units[e.type]!.tags.includes('superweapon')
+    ? rules.strategy.products[e.type]
+    : undefined
+}
+
+// Large free-for-alls only need to traverse the sources of each alliance's
+// direct sight. Store positions in the current roster, never live actors.
+// Insert public launchers in place to preserve first-contact survey order.
+export function sightSources(
+  rules: ReadRules,
+  players: readonly number[],
+  entities: readonly ReadActor[],
+) {
+  if (players.length < 3 || entities.length < 128) return
+  const byPlayer = new Map<number, number[]>()
+  for (const id of players) {
+    const group = players.find((p) => allied(rules, id, p))!
+    byPlayer.set(id, byPlayer.get(group) ?? [])
+  }
+  const groups = new Set(byPlayer.values())
+  if (groups.size < 3) return
+  for (let i = 0; i < entities.length; i++) {
+    const e = entities[i]!
+    if (publicLauncher(rules, e)) {
+      for (const group of groups) group.push(i)
+    } else byPlayer.get(e.owner)?.push(i)
+  }
+  return byPlayer
+}
+
+// Only geometry is cached. Occupants, cloaking, deposits and satellite
+// jamming are tested against the current state on every observation.
+export class SightMask {
+  readonly #cells: Uint32Array
+  #circles: number[] = []
+  #scratch: number[] = []
+  #ordered = false
+  #coverage: Uint32Array | undefined
+  readonly keys: number[] = []
+  #visible: number[] | undefined
+  get visible() {
+    return (this.#visible ??= orderedCells(this.#cells))
+  }
+  constructor(private readonly rules: ReadRules) {
+    const { width, height } = rules.map
+    this.#cells = new Uint32Array(Math.ceil((width * height) / 32))
+  }
+  has(key: number) {
+    return !!(this.#cells[key >>> 5]! & (1 << (key & 31)))
+  }
+  intersects(at: Point, width: number, height: number, seen: (key: number) => boolean) {
+    for (let y = at.y; y < at.y + height; y++) {
+      const offset = y * this.rules.map.width + at.x
+      for (let x = 0; x < width; x++) if (seen(offset + x)) return true
+    }
+    return false
+  }
+  refresh(
+    player: number,
+    entities: readonly ReadActor[],
+    scans: readonly { target: Point; range: number }[],
+    collectKeys = true,
+    sources?: readonly number[],
+  ) {
+    const circles = this.#scratch
+    circles.length = 0
+    const reveal = (at: Point, width: number, height: number) => {
+      for (let j = -1; j <= height; j++)
+        for (let i = -1; i <= width; i++) {
+          const x = at.x + i,
+            y = at.y + j
+          if (x >= 0 && x < this.rules.map.width && y >= 0 && y < this.rules.map.height)
+            circles.push(x, y, 0)
+        }
+    }
+    const count = sources?.length ?? entities.length
+    for (let i = 0; i < count; i++) {
+      const e = entities[sources ? sources[i]! : i]!
+      if (!allied(this.rules, player, e.owner)) {
+        // A public launcher discloses its foundation and perimeter, never its
+        // owner's sight circle. The same mask drives exploration and gaps.
+        const launcher = publicLauncher(this.rules, e)
+        if (launcher) reveal(e.parts.position, launcher.width, launcher.height)
+        continue
+      }
+      const p = center(this.rules, e)
+      circles.push(p.x, p.y, this.rules.units[e.type]!.sight)
+    }
+    for (const { target, range } of scans) circles.push(target.x, target.y, range)
+    if ((!collectKeys || this.#ordered) && circles.length === this.#circles.length) {
+      let i = 0
+      while (i < circles.length && circles[i] === this.#circles[i]) i++
+      if (i === circles.length) return false
+    }
+    this.#ordered = collectKeys
+    this.#scratch = this.#circles
+    this.#circles = circles
+    this.keys.length = 0
+    // A few movers in a large, mostly stationary formation shouldn't
+    // reproject everyone's circles. Keep per-cell reference counts only
+    // for this case. Ordered surveys always use the canonical pass.
+    const track = !collectKeys && circles.length >= 384 * 3 && this.#cells.byteLength <= 65536
+    if (track && this.#compact(circles)) {
+      let before = this.#scratch
+      if (!this.#coverage) {
+        this.#coverage = new Uint32Array(this.#cells.length * 32)
+        this.#cells.fill(0)
+        before = []
+      }
+      this.#adjust(before, circles, this.#coverage)
+    } else {
+      this.#coverage = undefined
+      this.#cells.fill(0)
+      for (let i = 0; i < circles.length; i += 3) this.#add(circles[i]!, circles[i + 1]!, circles[i + 2]!)
+    }
+    // The public list is sorted, while the field projection depends on
+    // the original encounter order. Never edit an earlier frame's list.
+    this.#visible = undefined
+    return true
+  }
+  remember(words: number[]) {
+    for (let i = 0; i < words.length; i++) words[i] = (words[i]! | this.#cells[i]!) >>> 0
+  }
+  // Snapshot data can be reallocated on every tick. Compare the words,
+  // never array identity, and keep earlier published lists immutable.
+  #last: number[] = []
+  #history: number[] = []
+  history(words: readonly number[], blind: ReadonlySet<number>) {
+    if (words.length !== this.#last.length || words.some((bits, i) => bits !== this.#last[i])) {
+      this.#last = words.slice()
+      this.#history = orderedCells(words)
+    }
+    return blind.size ? this.#history.filter((k) => !blind.has(k)) : this.#history
+  }
+  #compact(circles: readonly number[]) {
+    for (let i = 2; i < circles.length; i += 3) if (circles[i]! > 20) return false
+    return true
+  }
+  #adjust(before: readonly number[], after: readonly number[], coverage: Uint32Array) {
+    // Circle identities do not matter to a union. Skip a common suffix
+    // as well as a prefix when a casualty shifts the observation order.
+    let lo = 0,
+      a = before.length,
+      b = after.length
+    const same = (i: number, j: number) =>
+      before[i] === after[j] && before[i + 1] === after[j + 1] && before[i + 2] === after[j + 2]
+    while (a > lo && b > lo && same(a - 3, b - 3)) {
+      a -= 3
+      b -= 3
+    }
+    while (lo < a && lo < b && same(lo, lo)) lo += 3
+    for (let i = lo; i < a || i < b; i += 3) {
+      if (i < a && i < b && same(i, i)) continue
+      if (i < a) this.#change(before[i]!, before[i + 1]!, before[i + 2]!, coverage, -1)
+      if (i < b) this.#change(after[i]!, after[i + 1]!, after[i + 2]!, coverage, 1)
+    }
+  }
+  #change(x: number, y: number, r: number, coverage: Uint32Array, delta: 1 | -1) {
+    const { width, height } = this.rules.map
+    for (let row = Math.max(0, y - r); row <= Math.min(height - 1, y + r); row++) {
+      const reach = Math.floor(Math.sqrt(r * r - (row - y) ** 2))
+      const end = row * width + Math.min(width - 1, x + reach)
+      for (let k = row * width + Math.max(0, x - reach); k <= end; k++) {
+        const count = (coverage[k] = coverage[k]! + delta)
+        if (count === 0) this.#cells[k >>> 5] = this.#cells[k >>> 5]! & ~(1 << (k & 31))
+        else if (count === 1 && delta > 0) this.#cells[k >>> 5] = this.#cells[k >>> 5]! | (1 << (k & 31))
+      }
+    }
+  }
+  #add(x0: number, y0: number, radius: number) {
+    const { width, height } = this.rules.map
+    for (let y = Math.max(0, y0 - radius); y <= Math.min(height - 1, y0 + radius); y++) {
+      const half = Math.floor(Math.sqrt(radius * radius - (y - y0) ** 2))
+      const left = y * width + Math.max(0, x0 - half)
+      const right = y * width + Math.min(width - 1, x0 + half)
+      // Fill one span at a time. A large formation overlaps thousands
+      // of adjacent cells. Only the first observer of a bit contributes
+      // to the encounter order used by the non-persistent ore survey.
+      if (left > right) continue
+      const first = left >>> 5,
+        last = right >>> 5
+      for (let word = first; word <= last; word++) {
+        let mask = word === first ? -1 << (left & 31) : -1
+        if (word === last) mask &= 0xffffffff >>> (31 - (right & 31))
+        const previous = this.#cells[word]!
+        this.#cells[word] = previous | mask
+        if (this.#ordered)
+          for (let added = mask & ~previous; added; added &= added - 1)
+            this.keys.push(word * 32 + 31 - Math.clz32(added & -added))
+      }
+    }
+  }
+}
+
+// Exploration is authoritative when scouting grants lasting vision.
+// Store packed words in the simulation, independent of seat subscriptions.
+const surveys = new WeakMap<GameWorld, Map<number, SightMask>>()
+export function explore(w: GameWorld, tick: number) {
+  const map = w.rules.map
+  if (map.match?.fogOfWar !== false) return
+  const economy = w.globals.economy!
+  if (map.match.explored && !w.state.players.some((id) => economy.houses[id]!.shroudedAt)) return
+  const memory = (economy.exploration ??= {})
+  let masks = surveys.get(w)
+  if (!masks) surveys.set(w, (masks = new Map()))
+  const actors = [...w.entities()]
+  const sources = sightSources(w.rules, w.state.players, actors)
+  const updated = new Map<number, boolean>()
+  for (const id of w.state.players) {
+    if (map.match.explored && !economy.houses[id]!.shroudedAt) continue
+    const fresh = !memory[id]
+    const words = (memory[id] ??= Array<number>(Math.ceil((map.width * map.height) / 32)).fill(0))
+    if (economy.houses[id]!.shroudedAt === tick) words.fill(0)
+    // Allies share only today's direct sight. The remembered words
+    // belong to each player and may have been erased independently.
+    const group = w.state.players.find((p) => allied(w.rules, id, p))!
+    let mask = masks.get(group)
+    if (!mask) masks.set(group, (mask = new SightMask(w.rules)))
+    if (!updated.has(group)) {
+      const scans = economy.scans.filter((scan) => scan.until >= tick && allied(w.rules, id, scan.owner))
+      updated.set(group, mask.refresh(id, actors, scans, false, sources?.get(id)))
+    }
+    if (fresh || updated.get(group) || economy.houses[id]!.shroudedAt === tick) mask.remember(words)
+  }
+}
+
+export const exploration: System<Tactics> = {
+  id: 'visibility:explore',
+  version: '2',
+  after: ['objectives:victory'],
+  update(w) {
+    explore(w, w.tick + 1)
+  },
+}
