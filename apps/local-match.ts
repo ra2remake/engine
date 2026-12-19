@@ -12,12 +12,17 @@ import type { Archive, Launch, Mark, Snapshot } from './records.js'
 export { describe, readRecord, resolveRecord, MAX_FILE_BYTES } from './records.js'
 export type { Archive, Launch } from './records.js'
 
+type Seat = ReturnType<Match['openSeat']>
+export interface BotSeat {
+  input: Seat['input']
+  output: Pick<Seat['output'], 'query'>
+}
 export interface BotPlugin {
   readonly botRevision: number
   readonly defaultStrategy: string
   createBot(
     id: string,
-    seat: ReturnType<Match['openSeat']>,
+    seat: BotSeat,
     map: ReturnType<typeof briefing>,
   ): {
     readonly cadence: number
@@ -78,7 +83,9 @@ export function localMatch(
   const bots = !createBot
     ? []
     : seats.map((seat, i) => {
-        const bot = createBot(strategies[i]!, seat, terrain)
+        const port = { input: seat.input, output: { query: seat.output.query } }
+        const bot = createBot(strategies[i]!, port, terrain)
+        integer(bot.cadence, 'bot cadence', 1)
         if (save) bot.restore(save.brains[i]!)
         return bot
       })

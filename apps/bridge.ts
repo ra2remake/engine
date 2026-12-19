@@ -1,5 +1,13 @@
 // Wire data for the local content host. No DOM, file IO or running match.
 import type { Point } from '../modules/tactics/api.js'
+export interface BotType {
+  owner: string
+  folder: string
+  id: string
+  label: string
+  hint?: string
+  preferred: boolean
+}
 export type MatchMode = string
 export function modesOf(entry: Pick<MapEntry, 'modes' | 'oil' | 'rush'>): MatchMode[] {
   return entry.modes ?? (entry.oil ? ['megawealth'] : entry.rush ? ['duel'] : ['standard'])
