@@ -19,6 +19,7 @@ export interface MapEntry {
   modes?: MatchMode[]
   modeTags?: string[]
   sourcePack?: string
+  additionalProviders?: string[]
   userMap?: boolean
   mapMod?: string
   variant?: 'paired'
