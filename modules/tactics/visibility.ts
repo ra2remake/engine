@@ -98,6 +98,7 @@ export class SightMask {
     const count = sources?.length ?? entities.length
     for (let i = 0; i < count; i++) {
       const e = entities[sources ? sources[i]! : i]!
+      if (e.parts.missile) continue
       if (!allied(this.rules, player, e.owner)) {
         // A public launcher discloses its foundation and perimeter, never its
         // owner's sight circle. The same mask drives exploration and gaps.

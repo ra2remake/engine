@@ -45,6 +45,8 @@ export function owned(w: GameWorld, c: Command) {
   const id = c.payload.entity
   const unit = typeof id === 'number' ? w.get(id) : undefined
   return unit?.owner === c.playerId &&
+    !unit.parts.missile &&
+    !service(unit).wing &&
     !service(unit).sortie &&
     !(service(unit).factory && tagged(w.rules, unit.type, 'worker')) &&
     !service(unit).lift &&
@@ -207,6 +209,14 @@ export function packYard(w: GameWorld, e: Actor, destination?: Point) {
   return transform(w, e, type, destination)
 }
 
+function awaitingEvacuation(w: GameWorld, e: Actor) {
+  return (
+    e.parts.control.controller !== null &&
+    tagged(w.rules, e.type, 'tankbunker') &&
+    service(e).passengers.some((p) => p.owner !== e.owner)
+  )
+}
+
 function unitCommand(w: GameWorld, c: Command) {
   const e = owned(w, c)
   if (!e) return 'INVALID_ACTOR'
@@ -234,9 +244,16 @@ function unitCommand(w: GameWorld, c: Command) {
     disembark(w, e)
     return s.passengers.length ? 'EXIT_BLOCKED' : null
   }
-  if (e.parts.control.controller !== null) return 'CONTROLLED'
+  if (
+    e.parts.control.controller !== null &&
+    !(c.type === 'order:sell' && building(d) && !tagged(w.rules, e.type, 'yard'))
+  )
+    return 'CONTROLLED'
   if (c.type === 'order:sell') {
     if (!d.sellable) return 'CANNOT_SELL'
+    // Never discard an enemy tank because the new owner sold a bunker
+    // before the original crew found a legal exit.
+    if (awaitingEvacuation(w, e)) return 'EXIT_BLOCKED'
     const unit = w.rules.units[e.type]!,
       options = w.rules.strategy!,
       h = house(w, e.owner)
@@ -462,6 +479,7 @@ export function production(w: GameWorld, grids: Map<number, Network>) {
     const d = spec(w, e),
       s = service(e),
       h = house(w, e.owner)
+    if (w.tick % 15 === 0 && awaitingEvacuation(w, e)) disembark(w, e)
     if (s.packingUntil && s.packingUntil <= w.tick) delete s.packingUntil
     if (s.gate && s.gate.end <= w.tick) delete s.gate
     if (s.takeoff) {

@@ -18,6 +18,7 @@ export function briefing(rules: ReadRules) {
     obstacles: Object.keys(match?.obstacles ?? empty).map(Number),
     teams: match?.teams ?? empty,
     allyBase: match?.allyBase !== false,
+    refund: strategy?.refund ?? 50,
     bridgeStrength: strategy?.bridgeStrength ?? 0,
     bridges: match?.bridges ?? empty,
     repairHuts: spawns

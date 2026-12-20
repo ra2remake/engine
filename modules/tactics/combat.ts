@@ -1,3 +1,4 @@
+import { airborne } from './displacement.js'
 import { siteChanged } from './site-event.js'
 import { survivors } from './crew.js'
 import type { Vicinity } from './spatial.js'
@@ -16,7 +17,17 @@ import {
   stop,
   terrainSpeed,
 } from './model.js'
-import { building, landedEmplacement, disembark, house, service, tagged, center, spec } from './base.js'
+import {
+  surface,
+  building,
+  landedEmplacement,
+  disembark,
+  house,
+  service,
+  tagged,
+  center,
+  spec,
+} from './base.js'
 import { visible } from './movement.js'
 
 // Nonnegative integer arithmetic. Use one exact division for the distance
@@ -91,6 +102,8 @@ export function control(
     const oldest = w.get(controller.links[0]!)
     if (oldest) release(w, oldest)
   }
+  // The tank keeps its original allegiance when the bunker changes hands.
+  if (tagged(w.rules, target.type, 'tankbunker')) disembark(w, target)
   controller.links.push(target.id)
   target.parts.control.controller = source.id
   target.parts.control.originalOwner = target.owner
@@ -137,6 +150,7 @@ export function injure(
   weapon?: string,
   publicCause = false,
   fatal = false,
+  sourceOwner?: number,
 ) {
   if (
     !damage ||
@@ -153,12 +167,22 @@ export function injure(
   const status = target.parts.service
   if (status) {
     const aggressor = w.get(source)
-    if (aggressor && !!aggressor.owner !== !!target.owner) {
+    if (
+      aggressor &&
+      (!!aggressor.owner !== !!target.owner ||
+        (w.rules.behaviors?.[target.type]?.player === 'retaliate' &&
+          target.owner &&
+          !allied(w.rules, target.owner, aggressor.owner)))
+    ) {
       status.retaliation = source
       status.scanAfter = w.tick
     }
     if (status.infected && source !== status.infected.source) status.infected.damaged = true
     status.lastHit = w.tick + 1
+    if (building(spec(w, target))) {
+      if (aggressor?.owner && !allied(w.rules, target.owner, aggressor.owner)) status.attacker = source
+      else delete status.attacker
+    }
     const delay = w.rules.strategy!.products[target.type]!.camouflageDelay
     if (delay) status.coverAt = w.tick + 1 + delay
   }
@@ -188,7 +212,18 @@ export function injure(
         const a = position(target),
           b = position(other)
         if (Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) === 1)
-          injure(w, other, Math.floor(damage / 2), source, false, area, weapon, publicCause)
+          injure(
+            w,
+            other,
+            Math.floor(damage / 2),
+            source,
+            false,
+            area,
+            weapon,
+            publicCause,
+            false,
+            sourceOwner,
+          )
       }
     }
     if (
@@ -238,15 +273,32 @@ export function injure(
           worker.owner = worker.parts.control.originalOwner = killer?.owner ?? 0
           slave.factory = slave.cargo = slave.cargoValue = 0
         }
-      if (killer && killer.owner && !allied(w.rules, killer.owner, target.owner) && data.owner) {
-        const self = w.rules.units[killer.type]!,
-          value = w.rules.units[target.type]!.cost
-        house(w, killer.owner).killed++
-        if (w.rules.strategy.products[killer.type]!.trainable)
+      const passengers = service(target).passengers
+      if (
+        passengers.length &&
+        !building(d) &&
+        !airborne(w, target) &&
+        !terrainSpeed(surface(w), 'marine', position(target))
+      ) {
+        disembark(w, target)
+      }
+      // Cargo still aboard a wreck is lost. A projectile retains the
+      // attacker's house even if its launcher has already been destroyed.
+      const owner = sourceOwner ?? killer?.owner
+      if (owner && !target.parts.missile && !allied(w.rules, owner, data.owner) && data.owner) {
+        const lost = building(d)
+          ? []
+          : service(target).passengers.filter((p) => !allied(w.rules, owner, p.owner))
+        const value =
+          w.rules.units[target.type]!.cost + lost.reduce((n, p) => n + w.rules.units[p.type]!.cost, 0)
+        house(w, owner).killed += 1 + lost.length
+        if (killer?.owner === owner && w.rules.strategy.products[killer.type]!.trainable) {
+          const self = w.rules.units[killer.type]!
           service(killer).xp = Math.min(
             self.cost * w.rules.strategy.veteranRatio * 2,
             service(killer).xp + value,
           )
+        }
       }
     }
   }

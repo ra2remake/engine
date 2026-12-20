@@ -1,3 +1,5 @@
+import type { ReadActor, ReadRules } from './model.js'
+
 /** Fixed-point speeds in map units per tick. A rocket first accelerates
  * then cruises at its maximum speed. Its ascent and descent add path length.
  * All decisions about impact time are made once, when the weapon fires.
@@ -27,4 +29,20 @@ export function flightFraction(ticks: number, duration: number, speed: number, f
     return (flight.acceleration * n * (n + 1)) / 2 + speed * (t - n)
   }
   return travel(ticks) / travel(duration)
+}
+
+export function missilePosition(rules: ReadRules, e: ReadActor, tick: number) {
+  const { from, shot, launch } = e.parts.missile!
+  const time = Math.max(0, Math.min(tick, shot.due) - launch),
+    duration = shot.due - launch
+  const flight = rules.strategy!.weapons[shot.weapon]!.flight
+  const t = time / duration
+  const progress = flight
+    ? flightFraction(time, duration, rules.weapons[shot.weapon]!.speed, flight)
+    : t * t * (3 - 2 * t)
+  return {
+    x: from.x + (shot.x - from.x) * progress,
+    y: from.y + (shot.y - from.y) * progress,
+    progress,
+  }
 }

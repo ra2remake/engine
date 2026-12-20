@@ -221,10 +221,26 @@ export function parseRules(tables: Fields, mapId: string, override?: TriggerRegi
               t.actions.some((a) => record(a) && a.type === 'field:transfer'))),
       )
     const registry = override ?? (usesSites ? siteTriggers : strategy ? battleTriggers : standardTriggers)
+    const behaviors = rows(tables.behaviors ?? {}, 'behaviors', (d, key) => {
+      check(units[key], 'UNKNOWN_BEHAVIOR_UNIT ' + key)
+      const policy = (value: unknown) => {
+        check(
+          typeof value === 'string' &&
+            ['passive', 'retaliate', 'sight', 'pursue', 'hunt', 'default'].includes(value),
+          'INVALID_BEHAVIOR ' + key,
+        )
+        return value
+      }
+      return {
+        ...(d.neutral !== undefined ? { neutral: policy(d.neutral) } : {}),
+        ...(d.player !== undefined ? { player: policy(d.player) } : {}),
+      }
+    })
     const map = board(mapId, data, units, terrain, registry, strategy)
     if (strategy) parseMatch(map, data, strategy)
     return {
       ...(strategy ? { strategy } : {}),
+      ...(Object.keys(behaviors).length ? { behaviors } : {}),
       triggerFingerprint: registry.fingerprint,
       map,
       units,

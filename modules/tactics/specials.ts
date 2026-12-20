@@ -1,8 +1,10 @@
 import { displaceGroup } from './displacement.js'
-import type { Economy } from './strategy.js'
+import type { Economy, StrikeTeam } from './strategy.js'
 import type { Command } from '../../packages/contracts/protocol.js'
-import type { GameWorld, Point } from './model.js'
 import {
+  PARACHUTE_TICKS,
+  type GameWorld,
+  type Point,
   allied,
   CELL,
   distanceSquared,
@@ -40,6 +42,20 @@ export function launch(w: GameWorld, c: Command) {
     if (typeof x !== 'number' || typeof y !== 'number' || !inside(w.rules.map, { x, y }))
       return 'BAD_ORIGIN'
     origin = { x, y }
+    // A delayed group order can arrive after the selected vehicle moved,
+    // died or boarded a transport. Do not spend the charge on an empty tile.
+    if (c.payload.anchor !== undefined) {
+      const anchor = typeof c.payload.anchor === 'number' && w.get(c.payload.anchor)
+      if (
+        !anchor ||
+        anchor.owner !== e.owner ||
+        spec(w, anchor).group !== 'vehicle' ||
+        w.rules.units[anchor.type]!.movement === 'air' ||
+        service(anchor).lift ||
+        Math.max(Math.abs(position(anchor).x - x), Math.abs(position(anchor).y - y)) > d.range
+      )
+        return 'BAD_ORIGIN'
+    }
   }
   const flight = d.special === 'airdrop' ? approach(w, target) : undefined
   const at =
@@ -52,7 +68,10 @@ export function launch(w: GameWorld, c: Command) {
       teleport: 0,
       scan: 0,
       mutate: 10,
-      airdrop: flight ? Math.max(240, Math.ceil(((flight.steps + 4) * 80) / 3)) : 240,
+      airdrop: Math.ceil(
+        (Math.max(240, flight ? ((flight.steps + 4) * 80) / 3 : 240) * 100) /
+          (w.rules.strategy!.airdropSpeedPercent ?? 100),
+      ),
       control: 45,
     }[d.special]
   if (d.special === 'scan' && tagged(w.rules, e.type, 'recon-airfield')) {
@@ -103,7 +122,8 @@ function airdrop(w: GameWorld, owner: number, p: Point, amount: number) {
     const at = findExit(w, p, type, { width: 1, height: 1 }, 5)
     if (at) {
       const trooper = service(emitUnit(w, owner, type, at))
-      trooper.droppingUntil = trooper.disabledUntil = w.tick + 60
+      trooper.origin = 'airdrop'
+      trooper.droppingUntil = trooper.disabledUntil = w.tick + PARACHUTE_TICKS
     }
   }
 }
@@ -211,6 +231,38 @@ function sendPlane(w: GameWorld, owner: number, target: Point, range: number) {
   plane.parts.order = { kind: 'move', destination: target }
   return true
 }
+// The squadron shares a seeded inbound heading. As with reconnaissance
+// flights the simulation begins on legal boundary cells and the renderer
+// extends the first 45 ticks beyond the playable edge.
+export function strikeFlight(
+  w: GameWorld,
+  team: StrikeTeam,
+  count: number,
+  caller: number,
+  owner: number,
+  target: Point,
+  victim: number,
+) {
+  const type = team.aircraft!
+  const speed = w.rules.units[type]!.speed
+  const { start, exit, steps, heading } = approach(w, target)
+  const distance = steps * 2 + Math.abs(exit.x - target.x) + Math.abs(exit.y - target.y) + 12
+  const until = w.tick + Math.ceil((distance * CELL * 2) / speed) + 45 + count * team.spacing
+  const occupied = [...w.entities()].some(
+    (e) => w.rules.units[e.type]!.movement === 'air' && distanceSquared(position(e), start) === 0,
+  )
+  for (let i = 0; i < count; i++) {
+    const at = i === 0 && !occupied ? start : findExit(w, start, type, { width: 1, height: 1 }, 5)
+    if (!at) break
+    const plane = emitUnit(w, owner, type, at)
+    const state = service(plane)
+    state.facing = heading
+    state.sortie = { caller, target, exit, range: 0, until, approach: { heading, start: w.tick } }
+    plane.parts.weapon.readyAt = w.tick + 45 + i * team.spacing
+    plane.parts.order = { kind: 'attack', target: victim }
+  }
+}
+
 function overflights(w: GameWorld) {
   for (const e of w.entities()) {
     const flight = service(e).sortie
@@ -218,6 +270,13 @@ function overflights(w: GameWorld) {
     const at = position(e)
     if (flight.until <= w.tick || (flight.returning && distanceSquared(at, flight.exit) <= CELL ** 2)) {
       w.remove(e.id)
+      continue
+    }
+    if (flight.caller) {
+      if (!flight.returning && (e.parts.order.kind !== 'attack' || !service(e).ammo))
+        flight.returning = true
+      if (flight.returning && e.parts.order.kind !== 'move')
+        e.parts.order = { kind: 'move', destination: flight.exit }
       continue
     }
     if (!flight.returning && distanceSquared(at, flight.target) <= (2 * CELL) ** 2) {
@@ -275,6 +334,7 @@ export function specials(w: GameWorld) {
         w.tick + w.rules.strategy!.forceBlackout,
       )
     for (const actor of w.entities()) {
+      if (actor.parts.missile) continue
       const d = spec(w, actor),
         s = service(actor)
       const p0 = nearActor(w, origin, actor)

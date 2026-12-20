@@ -1,3 +1,5 @@
+import { updateHangar } from './carrier.js'
+import { missilePosition } from './trajectory.js'
 import { siteChanged } from './site-event.js'
 import { transferBuilding } from './ownership.js'
 import { careProvider } from './strategy.js'
@@ -347,7 +349,7 @@ function assignments(w: GameWorld, e: Actor) {
     if (w.tick >= s.workAt) complete(w, e, b, arrival)
     return
   }
-  stop(e)
+  if (m.kind !== 'service' || e.parts.order.kind !== 'attack') stop(e)
   if (w.tick < s.workAt) return
   if (m.kind === 'rearm') {
     const d = spec(w, e)
@@ -470,7 +472,13 @@ export const operations: System<Tactics> = {
     economy(w)
     const shields = new Map<number, Actor[]>()
     for (const e of w.entities()) {
-      if (!e.owner || service(e).lift) continue
+      if (!e.owner || e.parts.missile || service(e).lift) continue
+      const wing = service(e).wing
+      if (wing && w.get(wing.carrier)?.owner !== e.owner) {
+        w.remove(e.id)
+        continue
+      }
+      if (service(e).hangar) updateHangar(w, e)
       if (spec(w, e).special === 'force' && (service(e).buildUntil ?? 0) <= w.tick) {
         const group = shields.get(e.owner) ?? []
         group.push(e)
@@ -518,6 +526,11 @@ export const operations: System<Tactics> = {
     }
     supplies(w)
     specials(w)
+    for (const e of w.entities()) {
+      if (!e.parts.missile) continue
+      const { x, y } = missilePosition(w.rules, e, w.tick)
+      e.parts.position = { x: Math.round(x), y: Math.round(y) }
+    }
     acquire(w, grids)
   },
 }

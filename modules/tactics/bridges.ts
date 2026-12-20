@@ -50,6 +50,25 @@ export function bridgeSections(width: number, height: number, keys: unknown[]) {
   return parts
 }
 
+// Several tiles across the road share one health pool. Hit each
+// neighbouring section at most once, even on a three-tile-wide bridge.
+export function damageDeckAround(w: GameWorld, at: Point, damage: number, source: number) {
+  const { width, match } = w.rules.map
+  const deck = match!.bridges
+  const center = deck[pointKey(w, at)]
+  if (!center || at.under) return
+  const seen = new Set([center.keys[0]!])
+  damageDeck(w, at, damage, source)
+  for (let y = at.y - 1; y <= at.y + 1; y++)
+    for (let x = at.x - 1; x <= at.x + 1; x++) {
+      if (x < 0 || x >= width) continue
+      const next = deck[y * width + x]
+      if (!next || next.group !== center.group || seen.has(next.keys[0]!)) continue
+      seen.add(next.keys[0]!)
+      damageDeck(w, { x, y }, Math.floor(damage / 2), source)
+    }
+}
+
 export function damageDeck(w: GameWorld, at: Point, damage: number, source: number) {
   const strength = w.rules.strategy!.bridgeStrength
   const key = pointKey(w, at),

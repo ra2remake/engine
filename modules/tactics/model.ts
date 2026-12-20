@@ -8,6 +8,7 @@ import type { World } from '../../packages/simulation/world.js'
 
 // 100 subunits per lepton avoid early truncation of fractional-cell ranges.
 export const CELL = 25600
+export const PARACHUTE_TICKS = 120
 export const DIAGONAL = 36204
 export type Point = { x: number; y: number; under?: true }
 export type Spawn = Point & {
@@ -74,6 +75,7 @@ export interface Board {
 }
 export interface Rules {
   strategy?: Strategy
+  behaviors?: Record<string, { player?: string; neutral?: string }>
   triggerFingerprint: string
   units: Record<string, Unit>
   weapons: Record<string, Weapon>
@@ -91,6 +93,7 @@ export interface Parts {
   position: Point
   health: { hp: number }
   service?: Service
+  missile?: { from: Point; launch: number; shot: Shell }
   motor: { credit: number; next: Point | null }
   order: Order
   weapon: { readyAt: number; fireAt: number | null; heat: number }

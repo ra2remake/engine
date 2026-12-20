@@ -61,7 +61,7 @@ export function scatter(w: GameWorld, shot: Shell, at: Point, area: () => Vicini
     )
       continue
     const unit = w.rules.units[e.type]!
-    if (airborne(w.rules, e) !== meta.air || !gun.verses[unit.armor]) continue
+    if (airborne(w, e) !== meta.air || !gun.verses[unit.armor]) continue
     const point = nearActor(w, at, e),
       distance = distanceSquared(at, point)
     if (distance >= min && distance <= max) candidates.push({ id: e.id, point, distance })

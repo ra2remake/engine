@@ -60,7 +60,7 @@ export function applyRadiation(w: GameWorld) {
   for (const e of w.entities()) {
     if (!w.get(e.id) || building(spec(w, e)) || tagged(w.rules, e.type, 'radproof')) continue
     const d = w.rules.units[e.type]!
-    if (airborne(w.rules, e)) continue
+    if (airborne(w, e)) continue
     let level = 0,
       peak = 0,
       source: Site | undefined

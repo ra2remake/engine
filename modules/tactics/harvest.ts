@@ -182,11 +182,18 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
       s.workAt = w.tick + w.rules.strategy!.unloadDelay
       return
     }
-    const h = house(w, e.owner)
-    const multiplier = gridFor(w, e.owner).providers.has('purifier')
+    // An explicit delivery to an allied refinery supports its owner.
+    const h = house(w, depot.owner)
+    const multiplier = gridFor(w, depot.owner).providers.has('purifier')
       ? 100 + w.rules.strategy!.purifierBonus
       : 100
-    let amount = Math.floor((s.cargoValue * multiplier) / 100)
+    const batch = w.rules.strategy!.depositUnitsPerLoad ?? 1
+    const fraction = (s.creditRemainder ?? 0) + (h.oreRemainder ?? 0)
+    const value = s.cargoValue + Math.floor(fraction / batch)
+    if (fraction % batch) h.oreRemainder = fraction % batch
+    else delete h.oreRemainder
+    delete s.creditRemainder
+    let amount = Math.floor((value * multiplier) / 100)
     const link = service(depot).siphon,
       disc = link && link.until > w.tick ? w.get(link.source) : undefined
     if (
@@ -201,9 +208,10 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
     }
     h.credits += amount
     h.harvested += amount
-    w.emit('harvest:delivered', { owner: e.owner, entity: e.id, amount, ...p })
+    w.emit('harvest:delivered', { owner: depot.owner, entity: e.id, amount, ...p })
     s.blocked = 0
     s.cargo = 0
+    delete s.partialLoad
     s.cargoValue = 0
     s.workAt = w.tick + 2
     delete m.depot
@@ -348,15 +356,27 @@ function harvest(
     return
   }
   const field = fields[key]!
-  s.cargo++
-  s.cargoValue += field.kind === 'gem' ? rules.gemValue : rules.oreValue
-  s.workAt =
-    w.tick + (d.harvestRate ? Math.ceil(d.harvestRate / Math.max(1, d.storage)) : rules.loadDelay)
-  if (!--field.amount) {
+  // The hold is measured in loads. Share an incomplete load between
+  // adjacent deposits and carry fractional credits across deliveries.
+  const batch = rules.depositUnitsPerLoad ?? 1
+  const partial = s.partialLoad ?? 0
+  const taken = Math.min(batch - partial, field.amount)
+  const value =
+    taken * (field.kind === 'gem' ? rules.gemValue : rules.oreValue) + (s.creditRemainder ?? 0)
+  if (!partial) s.cargo++
+  if (taken + partial < batch) s.partialLoad = taken + partial
+  else delete s.partialLoad
+  s.cargoValue += Math.floor(value / batch)
+  if (value % batch) s.creditRemainder = value % batch
+  else delete s.creditRemainder
+  const delay = d.harvestRate ? Math.ceil(d.harvestRate / Math.max(1, d.storage)) : rules.loadDelay
+  s.workAt = w.tick + Math.ceil((delay * taken) / batch)
+  field.amount -= taken
+  if (!field.amount) {
     delete fields[key]
     m.target = null
   }
-  if (s.cargo >= Math.max(1, d.storage)) {
+  if (!s.partialLoad && s.cargo >= Math.max(1, d.storage)) {
     m.returning = true
     m.target = null
   }

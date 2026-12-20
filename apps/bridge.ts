@@ -7,6 +7,7 @@ export interface BotType {
   label: string
   hint?: string
   preferred: boolean
+  program?: import('../packages/contracts/data.js').Fields
 }
 export type MatchMode = string
 export function modesOf(entry: Pick<MapEntry, 'modes' | 'oil' | 'rush'>): MatchMode[] {
@@ -29,6 +30,7 @@ export interface MapEntry {
   sourcePack?: string
   additionalProviders?: string[]
   userMap?: boolean
+  controllers?: import('../packages/contracts/data.js').Fields
   mapMod?: string
   variant?: 'paired'
   rush?: boolean
@@ -42,6 +44,7 @@ export interface MapEntry {
 
 export interface MapObject extends Point {
   sourceId?: string
+  ignoreGrant?: boolean
   neutral?: string
   slot?: number
   type: string

@@ -234,7 +234,14 @@ export const victory = {
         [...w.entities()]
           .filter((e) => {
             if (!w.rules.strategy) return true
-            if (!e.owner || house(w, e.owner).eliminated) return false
+            if (
+              !e.owner ||
+              e.parts.missile ||
+              e.parts.service?.wing ||
+              e.parts.service?.sortie?.caller ||
+              house(w, e.owner).eliminated
+            )
+              return false
             const d = spec(w, e)
             if (d.group === 'civilian' || tagged(w.rules, e.type, 'insignificant')) return false
             return (
@@ -253,7 +260,7 @@ export const victory = {
           h.eliminated = true
           w.emit('player:defeated', { owner: id })
           for (const e of w.entities()) {
-            if (e.owner !== id) continue
+            if (e.owner !== id || e.parts.missile) continue
             if (e.parts.control.controller !== null) continue
             detach(w, e)
             if (spec(w, e).group === 'civilian') {

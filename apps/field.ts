@@ -4,9 +4,13 @@ import type { Field, MapObject } from '../apps/bridge.js'
 type Ini = Map<string, Record<string, string>>
 export type MapRule = { table: string; id?: string; instance?: string; when?: string; value: Fields }
 export interface Battlefield {
+  /** Declarative additions scoped to this map, applied after enabled MODs. */
+  extension?: import('../packages/content/index.js').Pack
+  zones?: Fields
   tiles: string[]
   levels: string[]
   underDeck?: Record<number, string>
+  bridgeScale?: Point
   radiation?: Fields
   starts: Point[]
   fields: Field[]

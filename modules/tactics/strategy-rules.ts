@@ -28,6 +28,13 @@ export function parseStrategy(
 ): Strategy {
   const defs = obj(tables.products, 'products')
   const options = obj(obj(tables.settings, 'settings').strategy, 'strategy')
+  // Apply pace settings once to the composed roster, including mod units.
+  const movement = integer(options.movementPercent ?? 100, 'movementPercent', 1, 1000)
+  const production = integer(options.productionPercent ?? 100, 'productionPercent', 1, 1000)
+  const harvest = integer(options.harvestPercent ?? 100, 'harvestPercent', 1, 1000)
+  const duration = (ticks: number, percent: number) => Math.max(1, Math.round((ticks * 100) / percent))
+  for (const u of Object.values(units))
+    if (u.speed) u.speed = Math.min(CELL, Math.max(1, Math.round((u.speed * movement) / 100)))
   const sideTable = obj(tables.sides, 'sides')
   function unit(v: unknown) {
     const id = identifier(v)
@@ -64,6 +71,8 @@ export function parseStrategy(
     armaments[key] = {
       effect,
       affectsAllies: flag(value.affectsAllies, true),
+      ...(value.singleBlast ? { singleBlast: flag(value.singleBlast) } : {}),
+      ...(value.dislodge ? { dislodge: flag(value.dislodge) } : {}),
       radiation: integer(value.radiation ?? 0, 'radiation', 0, 10000),
       breach: flag(value.breach),
       air: flag(value.air),
@@ -72,6 +81,13 @@ export function parseStrategy(
       delay: integer(value.delay ?? 3, 'burstDelay', 1, 600),
       homing: flag(value.homing),
       minimum: integer(value.minimum ?? 0, 'minRange'),
+    }
+    if (value.windup !== undefined)
+      armaments[key]!.windup = integer(value.windup, 'weapon windup', 0, 9000)
+    if (value.missile !== undefined) {
+      const type = unit(value.missile)
+      check(units[type]!.movement === 'air' && weapons[key]!.speed > 0, 'INVALID_MISSILE')
+      armaments[key]!.missile = type
     }
     if (value.flight) {
       const flight = obj(value.flight, 'flight')
@@ -158,6 +174,8 @@ export function parseStrategy(
             new Set(pads.map((q) => q.y * width + q.x)).size === pads.length,
           'INVALID_AIRFIELD_PADS',
         )
+      const wing = d.airWing ? obj(d.airWing, 'airWing') : undefined
+      const turnRate = d.turnRate ?? (group === 'naval' ? options.navalTurnRate : undefined)
       const team = d.strikeTeam ? obj(d.strikeTeam, 'strikeTeam') : null
       const teamGun = team ? weapon(team.weapon) : ''
       if (team) check(armaments[teamGun]?.effect === 'damage', 'BAD_AIRSTRIKE_WEAPON')
@@ -177,10 +195,21 @@ export function parseStrategy(
           ? { camouflageDelay: integer(d.camouflageDelay, 'camouflageDelay', 1, 9000) }
           : {}),
         ...(structure && d.buildup ? { buildup: integer(d.buildup, 'buildup', 1, 9000) } : {}),
-        ...(!structure && d.turnRate ? { turnRate: integer(d.turnRate, 'turnRate', 1, 128) } : {}),
+        ...(!structure && turnRate ? { turnRate: integer(turnRate, 'turnRate', 1, 128) } : {}),
+        ...(wing
+          ? {
+              airWing: {
+                type: unit(wing.type),
+                ...(wing.weapon ? { weapon: weapon(wing.weapon) } : {}),
+                size: integer(wing.size, 'airWing.size', 1, 12),
+                rebuild: integer(wing.rebuild, 'airWing.rebuild', 1, 36000),
+              },
+            }
+          : {}),
         ...(team
           ? {
               strikeTeam: {
+                ...(team.aircraft ? { aircraft: unit(team.aircraft) } : {}),
                 weapon: teamGun,
                 planes: integer(team.planes, 'planes', 1, 8),
                 elitePlanes: integer(team.elitePlanes ?? team.planes, 'elitePlanes', 1, 8),
@@ -208,7 +237,10 @@ export function parseStrategy(
         provides: ids(d.provides),
         tech: integer(d.tech ?? (group === 'civilian' ? -1 : 1), 'tech', -1, 100),
         limit: integer(d.limit ?? 0, 'limit'),
-        time: integer(d.time ?? Math.max(15, Math.floor((u.cost * 63) / 100)), 'time', 1, 1000000),
+        time: duration(
+          integer(d.time ?? Math.max(15, Math.floor((u.cost * 63) / 100)), 'time', 1, 1000000),
+          production,
+        ),
         power: integer(d.power ?? 0, 'power', -100000, 100000),
         powered: flag(d.powered),
         gapRadius: integer(d.gapRadius ?? 0, 'gapRadius', 0, 50),
@@ -229,7 +261,9 @@ export function parseStrategy(
         incomeDelay: integer(d.incomeDelay ?? 100, 'incomeDelay', 1),
         worker: d.worker ? unit(d.worker) : '',
         workers: integer(d.workers ?? 0, 'workers', 0, 20),
-        ...(d.harvestRate ? { harvestRate: integer(d.harvestRate, 'harvestRate', 1) } : {}),
+        ...(d.harvestRate
+          ? { harvestRate: duration(integer(d.harvestRate, 'harvestRate', 1), harvest) }
+          : {}),
         regen: integer(d.regen ?? 500, 'regen', 1),
         storage: integer(d.storage ?? 0, 'storage', 0, 5000),
         size: integer(d.size ?? 1, 'size', 1, 1000),
@@ -286,6 +320,27 @@ export function parseStrategy(
     for (const req of [...p.requires.flat(), ...p.bypass])
       check(known.has(req), 'UNKNOWN_PREREQUISITE ' + id + '/' + req)
   }
+  for (const d of Object.values(products)) {
+    const team = d.strikeTeam
+    if (team?.aircraft) {
+      const def = units[team.aircraft]!
+      check(
+        def.movement === 'air' &&
+          def.speed &&
+          def.weapons[0] === team.weapon &&
+          products[team.aircraft]?.ammo === armaments[team.weapon]!.burst,
+        'INVALID_STRIKE_AIRCRAFT',
+      )
+    }
+    const wing = d.airWing
+    if (wing)
+      check(
+        units[wing.type]!.movement === 'air' &&
+          products[wing.type]?.ammo &&
+          !products[wing.type]!.airWing,
+        'INVALID_CARRIER_WING',
+      )
+  }
   const config = (key: string, fallback: number, min = 1, max = 1000000) =>
     integer(options[key] ?? fallback, key, min, max)
   const result: Strategy = {
@@ -300,6 +355,9 @@ export function parseStrategy(
     bridgeStrength: config('bridgeStrength', 1500, 0),
     crashPercent: config('crashPercent', 50, 0, 1000),
     chronoTrigger: flag(options.chronoTrigger, true),
+    ...(options.chronoDelayPercent === undefined
+      ? {}
+      : { chronoDelayPercent: config('chronoDelayPercent', 100) }),
     chronoDistance: config('chronoDistance', 48),
     chronoThreshold: config('chronoThreshold', 0, 0),
     chronoMinimum: config('chronoMinimum', 16, 0),
@@ -327,6 +385,12 @@ export function parseStrategy(
     spySteal: config('spySteal', 50, 0, 100),
     forceDuration: config('forceDuration', 500),
     forceBlackout: config('forceBlackout', 1000, 0),
+    ...(options.depositUnitsPerLoad === undefined
+      ? {}
+      : { depositUnitsPerLoad: config('depositUnitsPerLoad', 1, 1, 100) }),
+    ...(options.airdropSpeedPercent === undefined
+      ? {}
+      : { airdropSpeedPercent: config('airdropSpeedPercent', 100, 1, 1000) }),
     oreValue: config('oreValue', 25),
     gemValue: config('gemValue', 50),
     capacity: config('capacity', 12),
@@ -336,8 +400,8 @@ export function parseStrategy(
     playersAttackNeutral: flag(options.playersAttackNeutral),
     nukeDelay: config('nukeDelay', 60),
     mineDelay: config('mineDelay', 180, 0),
-    loadDelay: config('loadDelay', 8),
-    unloadDelay: config('unloadDelay', 20),
+    loadDelay: duration(config('loadDelay', 8), harvest),
+    unloadDelay: duration(config('unloadDelay', 20), harvest),
     refund: config('refund', 50, 0, 100),
     repairStep: config('repairStep', 8),
     repairDelay: config('repairDelay', 14),
@@ -463,6 +527,14 @@ export function parseMatch(map: Board, d: Record<string, unknown>, rules: Strate
               return [key, v]
             }),
           ),
+        }
+      : {}),
+    ...(record(options.bridgeScale)
+      ? {
+          bridgeScale: {
+            x: integer(options.bridgeScale.x, 'bridge width factor', 1, 400),
+            y: integer(options.bridgeScale.y, 'bridge height factor', 1, 400),
+          },
         }
       : {}),
     bridges: bridgeSections(map.width, map.height, list(options.bridges)),

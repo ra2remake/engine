@@ -33,6 +33,7 @@ export const waterTargets = [
   'primary',
 ] as const
 export interface StrikeTeam {
+  aircraft?: string
   weapon: string
   planes: number
   elitePlanes: number
@@ -55,6 +56,7 @@ export interface Product {
   camouflageDelay?: number
   /** Chassis rotation per tick, in 1/256 turns. */
   turnRate?: number
+  airWing?: { type: string; size: number; rebuild: number; weapon?: string }
   strikeTeam?: StrikeTeam
   landTarget: (typeof landTargets)[number]
   waterTarget: (typeof waterTargets)[number]
@@ -159,20 +161,24 @@ export type Effect = (typeof effects)[number]
 export function firingCycle(
   reload: number,
   windup: number,
-  weapon: Pick<Armament, 'burst' | 'delay'>,
+  weapon: Pick<Armament, 'burst' | 'delay' | 'windup'>,
   percent?: number,
 ) {
-  const fixed = windup + (weapon.burst - 1) * weapon.delay
+  const fixed = (weapon.windup ?? windup) + (weapon.burst - 1) * weapon.delay
   const cooldown = Math.max(1, percent ? Math.round(((reload + fixed) * 100) / percent) - fixed : reload)
   return { cooldown, period: fixed + cooldown }
 }
 
 export interface Armament {
+  missile?: string
+  windup?: number
   flight?: import('./trajectory.js').RocketFlight
   detonation?: string
   shrapnel?: { weapon: string; count: number }
   radiation: number
   affectsAllies: boolean
+  dislodge?: boolean
+  singleBlast?: boolean
   effect: Effect
   breach: boolean
   air: boolean
@@ -203,6 +209,7 @@ export interface Strategy {
   crashPercent: number
   bridgeStrength: number
   chronoTrigger: boolean
+  chronoDelayPercent?: number
   chronoDistance: number
   chronoThreshold: number
   chronoMinimum: number
@@ -225,6 +232,8 @@ export interface Strategy {
   spyBlackout: number
   multiEngineer?: boolean
   spySteal: number
+  depositUnitsPerLoad?: number
+  airdropSpeedPercent?: number
   oreValue: number
   gemValue: number
   capacity: number
@@ -285,6 +294,7 @@ export interface MatchOptions {
   crates: boolean
   obstacles: Record<number, string>
   underDeck?: Record<number, string>
+  bridgeScale?: Point
   bridges: Record<number, import('./bridges.js').Span>
   factions: Record<number, string>
   countries: Record<number, string>
@@ -334,6 +344,7 @@ export interface House {
   blackout: number
   spyTech: string[]
   harvested: number
+  oreRemainder?: number
   passiveIncome: number
   revealUntil: number
   shroudedAt?: number
@@ -409,6 +420,7 @@ export interface Service {
   crewCount?: number
   replacements?: number[]
   sortie?: {
+    caller?: number
     approach?: { heading: number; start: number }
     range: number
     until: number
@@ -437,6 +449,11 @@ export interface Service {
   hull?: number
   cargo: number
   cargoValue: number
+  partialLoad?: number
+  creditRemainder?: number
+  origin?: 'survivor' | 'airdrop'
+  hangar?: { plane: number; readyAt: number; hp: number; xp: number }[]
+  wing?: { carrier: number; slot: number; returning?: true }
   xp: number
   ammo: number
   passengers: Passenger[]
@@ -454,6 +471,8 @@ export interface Service {
   deployed: boolean
   grant: string
   infected: {
+    hp?: number
+    xp?: number
     damaged?: boolean
     type: string
     owner: number
@@ -468,6 +487,8 @@ export interface Service {
   frozenUntil: number
   erase: number
   lastHit: number
+  attacker?: number
+  surfacedUntil?: number
   subcell: number
   blocked: number
   route: number[]

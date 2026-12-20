@@ -1,3 +1,6 @@
+import { strikeFlight } from './specials.js'
+import { freeGrapple } from './effects.js'
+import { launchWing } from './carrier.js'
 import { firingCycle } from './strategy.js'
 import { airborne, advanceLift } from './displacement.js'
 import { flightTicks } from './trajectory.js'
@@ -6,12 +9,12 @@ import { skilled, trained } from './veterancy.js'
 import { damageObstacle } from './walls.js'
 import { Vicinity } from './spatial.js'
 import { allied } from './model.js'
-import { damageDeck, demolishBridge } from './bridges.js'
+import { damageDeck, damageDeckAround, demolishBridge } from './bridges.js'
 import { radiationSite } from './radiation.js'
 import { support, warhead } from './effects.js'
 import type { System } from '../../packages/simulation/world.js'
 import type { Actor, GameWorld, Shell, Tactics } from './model.js'
-import { CELL, facing, distanceSquared, position, stop } from './model.js'
+import { CELL, spawnUnit, facing, distanceSquared, position, stop } from './model.js'
 import { control, effect, hitDamage, injure, overload, release } from './combat.js'
 import {
   attackAllowed,
@@ -54,6 +57,7 @@ function fire(
     !target &&
     order.kind === 'move' &&
     tagged(w.rules, e.type, 'opportunity') &&
+    !def.tags.includes('manual-fire') &&
     s.scanAfter <= w.tick
   ) {
     s.scanAfter = w.tick + 6
@@ -81,7 +85,11 @@ function fire(
     if (s.structuralBeam) delete s.structuralBeam
     state.fireAt = null
     state.heat = def.rateDown ? Math.max(0, state.heat - def.rateDown) : 0
-    if (target && dist < choice.meta.minimum ** 2) stop(e)
+    if (
+      target &&
+      (dist < choice.meta.minimum ** 2 || (s.mission?.kind === 'service' && dist > choice.range ** 2))
+    )
+      stop(e)
     return
   }
   const { weapon, meta, id, air } = choice
@@ -97,12 +105,18 @@ function fire(
   }
   if (d.turnRate) s.hull ??= s.facing * 32
   s.facing = facing(p, aim)
-  if (d.turnRate && !tagged(w.rules, e.type, 'turret') && order.kind !== 'move') s.hull = s.facing * 32
+  if (d.turnRate && d.group !== 'naval' && !tagged(w.rules, e.type, 'turret') && order.kind !== 'move')
+    s.hull = s.facing * 32
   if (def.thresholds.length) state.heat = Math.min(def.thresholds.at(-1)!, state.heat + def.rateUp)
   if (w.tick < state.readyAt) return
-  state.fireAt ??= w.tick + (s.burst ? 0 : def.windup)
+  state.fireAt ??= w.tick + (s.burst ? 0 : (meta.windup ?? def.windup))
   if (w.tick < state.fireAt) return
   state.fireAt = null
+  const launch = d.airWing && (!d.airWing.weapon || d.airWing.weapon === id)
+  if (launch && !launchWing(w, e, target, aim)) {
+    state.readyAt = w.tick + 5
+    return
+  }
   if (target && order.kind === 'attack' && def.tags.includes('magnet') && building(spec(w, target)))
     s.structuralBeam = id
   const camouflage = spec(w, e).camouflageDelay
@@ -116,12 +130,15 @@ function fire(
   const reload = Math.floor((weapon.rof * interval * load.interval) / (10000 * shooters))
   state.readyAt =
     w.tick + (s.burst ? meta.delay : firingCycle(reload, def.windup, meta, d.fireRatePercent).cooldown)
+  if (def.tags.includes('surface-on-fire')) s.surfacedUntil = w.tick + 60
   // A non-final ground attack fires one burst. Obstacle orders run until the
   // obstruction is destroyed, and a final bombardment remains continuous.
   if (!s.burst && order.kind === 'bombard' && !order.obstacle && s.plan?.active?.type === 'order:bombard')
     stop(e)
   if (d.ammo && !--s.ammo) {
-    s.mission = { kind: 'rearm', target: s.factory }
+    if (s.wing) s.wing.returning = true
+    else if (s.sortie?.caller) s.sortie.returning = true
+    else s.mission = { kind: 'rearm', target: s.factory }
     stop(e)
   }
   const power = e.owner ? support(w, e, currentGrid) : 0
@@ -130,7 +147,7 @@ function fire(
   const due = flight ? w.tick + flight.arrival : w.tick + flightTicks(dist, weapon.speed, meta.flight)
   if (
     target?.owner &&
-    !w.rules.units[e.type]!.tags.includes('dive') &&
+    (!def.tags.includes('dive') || def.tags.includes('surface-on-fire')) &&
     !allied(w.rules, target.owner, e.owner)
   ) {
     const at = position(e),
@@ -171,11 +188,16 @@ function fire(
     undefined,
     area,
   )
+  // The carrier orders a launch. Only its aircraft deliver damage.
+  if (launch) return
   if (flight && target) {
-    // Aircraft here are a scheduled flyby. Each missile has its own
-    // detonation time and hit test. The flare itself does no damage.
+    // Older rules without an aircraft definition still use a timed flyby.
     const missile = cfg.weapons[flight.weapon]!
     state.readyAt = w.tick + (load.level === 2 ? flight.eliteRecharge : flight.recharge)
+    if (flight.aircraft) {
+      strikeFlight(w, flight, planes, e.id, e.owner, aim, target.id)
+      return
+    }
     for (let i = 0; i < planes; i++)
       for (let n = 0; n < missile.burst; n++) {
         w.globals.shots.push({
@@ -191,8 +213,8 @@ function fire(
       }
     return
   }
-  return {
-    source: e.id,
+  const shot: Shell = {
+    source: s.sortie?.caller ?? e.id,
     owner: e.owner,
     weapon: id,
     ...aim,
@@ -202,6 +224,15 @@ function fire(
     multiplier: Math.floor(((strength + power * cfg.prismSupport) * load.damage * s.attackBoost) / 10000),
     ...(target && (meta.homing || !weapon.speed) ? { target: target.id } : {}),
   }
+  // Store the payload only on the live projectile. Interception removes
+  // it together with the actor, even after a save/load or launcher loss.
+  if (meta.missile && due > w.tick) {
+    const missile = spawnUnit(w, { ...p, type: meta.missile, owner: e.owner })
+    missile.parts.missile = { from: { ...p }, launch: w.tick, shot }
+    service(missile).facing = facing(p, aim)
+    return
+  }
+  return shot
 }
 
 function impact(w: GameWorld, shot: Shell, area: () => Vicinity) {
@@ -209,6 +240,7 @@ function impact(w: GameWorld, shot: Shell, area: () => Vicinity) {
     target = shot.target ? w.get(shot.target) : undefined
   const aim = target ? nearActor(w, shot, target) : { x: shot.x, y: shot.y }
   const meta = w.rules.strategy!.weapons[shot.weapon]!
+  if (meta.dislodge && target) freeGrapple(w, target)
   const direct = !weapon.radius && shot.intended ? w.get(shot.intended) : undefined
   const contact =
     target ?? (direct && distanceSquared(nearActor(w, aim, direct), aim) === 0 ? direct : undefined)
@@ -239,13 +271,33 @@ function impact(w: GameWorld, shot: Shell, area: () => Vicinity) {
         if (f && distanceSquared(f, aim) <= weapon.radius ** 2 && --f.amount <= 0) delete fields[k]
       }
   }
-  const obstacle = w.rules.map.match!.obstacles[aim.x + aim.y * w.rules.map.width]
+  const mapKey = aim.x + aim.y * w.rules.map.width
+  const obstacle = w.rules.map.match!.obstacles[mapKey]
+  const onDeck =
+    !shot.air &&
+    w.rules.map.match!.bridges[mapKey] &&
+    weapon.mode === 'damage' &&
+    !shot.under &&
+    !target?.parts.position.under &&
+    area()
+      .ordered(aim, 0)
+      .some(
+        (v) =>
+          w.get(v.id) &&
+          !airborne(w, v) &&
+          !position(v).under &&
+          !building(spec(w, v)) &&
+          distanceSquared(position(v), aim) === 0,
+      )
+  if (onDeck)
+    damageDeckAround(w, aim, Math.floor((weapon.damage * (shot.multiplier ?? 100)) / 100), shot.source)
   if (
     !shot.air &&
     (meta.breach || (obstacle && weapon.mode === 'damage' && tagged(w.rules, obstacle, 'tree')))
   ) {
     const amount = Math.floor((weapon.damage * (shot.multiplier ?? 100)) / 100)
-    if (meta.breach) damageDeck(w, aim, amount, shot.source)
+    if (meta.breach && !onDeck && !shot.under && !target?.parts.position.under)
+      damageDeck(w, aim, amount, shot.source)
     damageObstacle(w, aim, amount, shot.source)
   }
   if (!weapon.radius && shot.intended && !direct) return
@@ -262,7 +314,7 @@ function impact(w: GameWorld, shot: Shell, area: () => Vicinity) {
       ((shot.fragment || !meta.affectsAllies) && allied(w.rules, shot.owner, victim.owner))
     )
       continue
-    if (airborne(w.rules, victim) !== shot.air) continue
+    if (airborne(w, victim) !== shot.air) continue
     if (shot.source === victim.id && tagged(w.rules, victim.type, 'suicide')) continue
     const squared = distanceSquared(nearActor(w, aim, victim), aim)
     if (squared > weapon.radius ** 2) continue
@@ -302,7 +354,7 @@ function impact(w: GameWorld, shot: Shell, area: () => Vicinity) {
     let base = hitDamage(weapon, def.armor, Math.floor(Math.sqrt(squared)))
     // Each occupied cell contributes its own attenuated blast. Apply a
     // single aggregate hit to avoid multiple deaths and duplicate effects.
-    if (weapon.radius && building(spec(w, victim))) {
+    if (weapon.radius && !meta.singleBlast && building(spec(w, victim))) {
       base = 0
       for (const tile of footprint(position(victim), spec(w, victim))) {
         const dist = distanceSquared(tile, aim)
@@ -347,6 +399,8 @@ function deal(w: GameWorld, victim: Actor, base: number, shot: Shell, area: () =
     area,
     shot.weapon,
     !!shot.special || !!shot.deathExplosion,
+    false,
+    shot.owner,
   )
 }
 
@@ -403,8 +457,11 @@ export const battleCombat: System<Tactics> = {
       }
       return index
     }
+    const arriving: Actor[] = []
     for (const e of w.entities())
-      if (e.owner || e.parts.order.kind === 'attack') {
+      if (e.parts.missile) {
+        if (e.parts.missile.shot.due <= w.tick) arriving.push(e)
+      } else if (e.owner || e.parts.order.kind === 'attack') {
         // Idle guns with no pending cooldown work are already in the state
         // the no-target branch of fire() would write back.
         const { weapon, order } = e.parts
@@ -431,6 +488,12 @@ export const battleCombat: System<Tactics> = {
       }
     }
     shots.length = kept
+    // Anti-air hits on the last tick still count.
+    for (const e of arriving) {
+      if (!w.get(e.id)) continue
+      w.remove(e.id)
+      impact(w, e.parts.missile!.shot, area)
+    }
     for (const e of w.entities()) {
       if (!e.owner) continue
       const c = e.parts.control

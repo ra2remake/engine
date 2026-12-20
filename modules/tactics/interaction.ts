@@ -1,4 +1,4 @@
-import { allied, CELL, distanceSquared } from './model.js'
+import { allied } from './model.js'
 import { building } from './foundation.js'
 import type { ReadRules, Point } from './model.js'
 
@@ -7,10 +7,15 @@ import type { ReadRules, Point } from './model.js'
 export function nearestBridge(rules: ReadRules, at: Point) {
   const { width, match } = rules.map
   const parts = match!.bridges
+  // Measure hut reach in the original projected axes. Multiply both
+  // sides by 2*sx²*sy² to keep section selection deterministic.
+  const { x: sx, y: sy } = match!.bridgeScale ?? { x: 1, y: 1 }
   let group: number | undefined,
-    distance = (9 * CELL) ** 2
+    distance = 2 * (9 * sx * sy) ** 2
   for (const key of Object.keys(parts).map(Number)) {
-    const d = distanceSquared(at, { x: key % width, y: Math.floor(key / width) })
+    const dx = at.x - (key % width),
+      dy = at.y - Math.floor(key / width)
+    const d = ((dx - dy) * sy) ** 2 + ((dx + dy) * sx) ** 2
     if (d > distance) continue
     distance = d
     group = parts[key]!.group
@@ -116,7 +121,7 @@ export function entryAction(rules: ReadRules, e: Contact, b: Contact) {
       return 'service'
     if (ally && d.producers.includes('aircraft') && group === 'aircraft') return 'rearm'
     if (
-      ally &&
+      friend &&
       tagged(b.type, 'refinery') &&
       !d.worker &&
       tagged(e.type, 'miner') &&

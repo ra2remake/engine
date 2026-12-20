@@ -1,6 +1,7 @@
 import { careProvider, lanes } from './strategy.js'
 import type { PlanStep } from './plan.js'
 import { liftMotion } from './displacement.js'
+import { missilePosition } from './trajectory.js'
 import { submerged, disguise, concealed } from './disguise.js'
 import { unitLane } from './foundation.js'
 import { allied } from './model.js'
@@ -30,6 +31,7 @@ export interface Row extends Point {
   maxHp: number
   combat?: {
     /** View ticks. The first image of simulation tick T is displayed at T + 1. */
+    missile?: { weapon: string; progress: number; dx: number; dy: number }
     packingUntil?: number
     construction?: { start: number; end: number }
     camouflaged?: true
@@ -52,6 +54,8 @@ export interface Row extends Point {
     exposedVehicle?: string
     deployed: boolean
     warming?: boolean
+    releaseAt?: number
+    burstIndex?: number
     shield: boolean
     forceShield?: boolean
     // Status visuals describe the visible victim only. The source, expiry
@@ -84,12 +88,17 @@ export interface Row extends Point {
       disguise?: { owner: number; type: string }
       plan?: PlanStep[]
       mission: Mission | null
+      pathBlocked?: true
       repairing: boolean
       awaitingFunds?: true
+      bonusPending?: boolean
       repairSuppressed?: true
       bomb?: boolean
       controlled?: boolean
       used?: number
+      origin?: 'survivor' | 'airdrop'
+      aircraftReady?: number
+      aircraftXP?: number[]
       firstPassenger?: string
       crew?: { type: string; xp: number }[]
       rally: Point | null
@@ -125,6 +134,8 @@ export interface EconomyView extends House {
   locked: Record<string, string>
   fields: Field[]
   outages?: { owner: number; until: number }[]
+  attacks?: { site: number; source: number }[]
+  incoming?: (Point & { at: number; range: number })[]
   eliminatedPlayers: number[]
 }
 export interface Info {
@@ -341,6 +352,7 @@ function sealRow(row: Row) {
     if (combat.moving) Object.freeze<Covered<Point, never>>(combat.moving)
     if (combat.rest) Object.freeze<Covered<Point, never>>(combat.rest)
     if (combat.construction) freeze(combat.construction)
+    if (combat.missile) freeze(combat.missile)
     if (combat.inbound) freeze(combat.inbound)
     if (combat.recharge) freeze(combat.recharge)
     if (combat.gate) freeze(combat.gate)
@@ -349,7 +361,15 @@ function sealRow(row: Row) {
     Object.freeze<
       Covered<
         Combat,
-        'moving' | 'rest' | 'construction' | 'inbound' | 'recharge' | 'gate' | 'takeoff' | 'tractor'
+        | 'moving'
+        | 'rest'
+        | 'construction'
+        | 'inbound'
+        | 'recharge'
+        | 'gate'
+        | 'takeoff'
+        | 'tractor'
+        | 'missile'
       >
     >(combat)
   }
@@ -361,8 +381,11 @@ function sealRow(row: Row) {
       if (detail.plan) freeze(detail.plan)
       if (detail.mission) freeze(detail.mission)
       if (detail.crew) freeze(detail.crew)
+      if (detail.aircraftXP) freeze(detail.aircraftXP)
       if (detail.rally) freeze(detail.rally)
-      Object.freeze<Covered<Detail, 'disguise' | 'plan' | 'mission' | 'crew' | 'rally'>>(detail)
+      Object.freeze<Covered<Detail, 'disguise' | 'plan' | 'mission' | 'crew' | 'rally' | 'aircraftXP'>>(
+        detail,
+      )
     }
     Object.freeze<Covered<Own, 'order' | 'status'>>(own)
   }
@@ -429,7 +452,7 @@ function project(
   let mask = cache.masks.get(group)
   if (!mask) cache.masks.set(group, (mask = new SightMask(rules)))
   const temporary = s.globals.economy?.flashes?.filter(
-    (f) => f.until >= s.nextTick && allied(rules, player, f.owner),
+    (f) => f.until > s.nextTick && allied(rules, player, f.owner),
   )
   const memory = s.globals.economy?.exploration?.[player]
   const rows: Row[] = []
@@ -600,7 +623,7 @@ function project(
   function detected(e: ReadActor, masked: boolean) {
     detectors ??= new Vicinity(
       rules,
-      s.entities.filter((a) => allied(rules, player, a.owner)),
+      s.entities.filter((a) => !a.parts.missile && allied(rules, player, a.owner)),
     )
     const at = position(e)
     return detectors.viewers(at).some((a) => {
@@ -619,6 +642,7 @@ function project(
   // only those that may receive a per-seat beam or replacement event.
   const deploying = frame?.events.some((event) => event.type === 'unit:deployed')
   const pending: Row[] = []
+  const attacks: { site: number; source: number }[] = []
   function publish(row: Row) {
     if (cache.survey) {
       if ((row.own && deploying) || linked.has(row.id)) pending.push(row)
@@ -694,7 +718,13 @@ function project(
     }
     if (cell.under) row.under = true
     if (!e.owner && status?.neutral) row.neutral = status.neutral
-    if (e.owner === player && !status?.sortie && !(status?.factory && tagged(rules, e.type, 'worker')))
+    if (
+      e.owner === player &&
+      !e.parts.missile &&
+      !status?.sortie &&
+      !status?.wing &&
+      !(status?.factory && tagged(rules, e.type, 'worker'))
+    )
       row.own = {
         order:
           order.kind === 'idle' && cache.survey
@@ -830,6 +860,10 @@ function project(
         combat.care = provider
         if (status.healedAt) combat.healedAt = status.healedAt
       }
+      if (e.parts.missile) {
+        const { x, y, progress } = missilePosition(rules, e, now - 1)
+        combat.missile = { weapon: e.parts.missile.shot.weapon, progress, dx: x - cell.x, dy: y - cell.y }
+      }
       if (tags.includes('dive')) {
         if (submerged(e, now)) combat.diving = true
         else combat.surfaced = true
@@ -844,7 +878,11 @@ function project(
       if (status.disabledUntil > now && tags.includes('chronojump')) combat.phasing = true
       if (status.chaosUntil > now) combat.berserk = true
       if (control.controller !== null) combat.controlled = true
-      if (weapon.fireAt !== null) combat.warming = true
+      if (weapon.fireAt !== null) {
+        combat.warming = true
+        combat.releaseAt = weapon.fireAt + 1
+      }
+      if (status.burst) combat.burstIndex = status.burst
       if (combat.shield && status.forceShield) combat.forceShield = true
       if (halt) combat.rest = { ...halt.to }
       if (status.lift) {
@@ -867,7 +905,20 @@ function project(
           disabledUntil: status.disabledUntil,
           xp: status.xp,
         }
+        if (status.blocked >= 4) detail.pathBlocked = true
+        if (status.origin) detail.origin = status.origin
+        if (d.airWing) {
+          detail.aircraftReady =
+            status.hangar?.filter((b) => !b.plane && b.readyAt <= now).length ?? d.airWing.size
+          detail.aircraftXP =
+            status.hangar?.map((b) =>
+              b.plane ? (byId(s.entities, b.plane)?.parts.service?.xp ?? 0) : b.xp,
+            ) ?? Array(d.airWing.size).fill(0)
+        }
+        if (d.bonus) detail.bonusPending = !status.initialized
         row.own.status = detail
+        if (status.attacker && now - status.lastHit <= 6 * rules.tickRate)
+          attacks.push({ site: e.id, source: status.attacker })
         const lane = d.producers.length && unitLane(d)
         if (lane && grid?.factories.get(lane)?.[0]?.id === e.id) detail.primary = true
         if (status.disguise) detail.disguise = { ...status.disguise }
@@ -904,6 +955,20 @@ function project(
   // table, so use its final state only for ordinary visible casualties.
   function contact(id: unknown) {
     return economy && typeof id === 'number' ? byId(rows, id) : undefined
+  }
+  // Only disclose attackers still in direct contact and public launch notices.
+  if (economy) {
+    for (const hit of attacks) {
+      const attacker = contact(hit.source)
+      if (attacker && !allied(rules, player, attacker.owner)) (economy.attacks ??= []).push(hit)
+    }
+    for (const strike of s.globals.economy!.strikes) {
+      if (!['strike', 'storm', 'control'].includes(strike.ability) || allied(rules, player, strike.owner))
+        continue
+      const blast = strike.payload ? (rules.weapons[strike.payload]?.radius ?? 0) / CELL : 0
+      const incoming = (economy.incoming ??= [])
+      incoming.push({ ...strike.target, at: strike.at, range: Math.max(blast, strike.range) })
+    }
   }
   // A clipped line has no hidden actor id or endpoint outside this seat's sight.
   for (const { shooter, target, weapon, structural } of links) {
@@ -943,7 +1008,9 @@ function project(
       subcell: row.combat!.subcell,
       ...(row.combat!.rest ? { offset: { to: row.combat!.rest, travel: row.combat!.travel } } : {}),
       airborne:
-        !!row.combat?.lifted || (rules.units[row.type]!.movement === 'air' && !row.combat!.parked),
+        !!row.combat?.landing ||
+        !!row.combat?.lifted ||
+        (rules.units[row.type]!.movement === 'air' && !row.combat!.parked),
     }
   }
   for (const { type, data, witnesses } of frame?.events ?? []) {

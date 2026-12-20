@@ -44,14 +44,19 @@ export function detection(
   return tagged(rules, viewer.type, 'detector') ? sight : 1
 }
 function stance(w: GameWorld, e: ReadActor) {
+  const policy = w.rules.behaviors?.[e.type]?.[e.owner ? 'player' : 'neutral']
+  if (policy && policy !== 'default') return policy
+  if (e.owner) return 'default'
   return w.rules.map.match!.neutralPolicies?.[e.parts.service?.neutral ?? 'neutral'] ?? 'pursue'
 }
 function engages(w: GameWorld, e: Actor, target: Actor) {
+  const policy = stance(w, e)
+  if (policy === 'passive' || (policy === 'retaliate' && service(e).retaliation !== target.id))
+    return false
   if (e.owner && target.owner) return true
   if (!e.owner && !target.owner) return false
   if (e.owner) return w.rules.map.match!.playersAttackNeutral || service(e).retaliation === target.id
-  const behavior = stance(w, e)
-  return behavior !== 'passive' && (behavior !== 'retaliate' || service(e).retaliation === target.id)
+  return true
 }
 export function canSee(
   w: GameWorld,
@@ -120,6 +125,7 @@ export function canSee(
   // A forced shot may target an apparent soldier in view. A tree carries
   // no selectable id and can only be shelled at its projected cell.
   const sees = (ally: ReadActor) => {
+    if (ally.parts.missile) return false
     const p = center(w.rules, ally)
     const rad =
       target && (hidden || diving)
@@ -195,20 +201,30 @@ export function canSee(
       }
     if (!satellite) return false
   }
+  // A building can straddle a gap field. Use the same visible footprint
+  // as the observer, including the intersection of multiple gap fields.
+  let cells: Point[] | undefined
   for (const screen of index?.screens ?? w.entities()) {
-    const d = spec(w, screen)
+    const jammer = spec(w, screen)
     if (
       !screen.owner ||
       allied(w.rules, owner, screen.owner) ||
-      !d.gapRadius ||
+      !jammer.gapRadius ||
       service(screen).disabledUntil > w.tick
     )
       continue
-    if (
-      distanceSquared(center(w.rules, screen), at) <= (d.gapRadius * CELL) ** 2 &&
-      !gridFor(w, screen.owner).low
-    )
-      return false
+    const origin = center(w.rules, screen),
+      radius = (jammer.gapRadius * CELL) ** 2
+    if (distanceSquared(origin, nearest(origin, at, d)) > radius || gridFor(w, screen.owner).low) continue
+    if (!cells) {
+      const all =
+        (match.fogOfWar === false && match.explored && !house(w, owner).shroudedAt) ||
+        house(w, owner).revealUntil > w.tick ||
+        gridFor(w, owner).providers.has('satellite')
+      cells = [...footprint(at, d)].filter((p) => all || exploredCell(memory, pointKey(w, p)))
+    }
+    cells = cells.filter((p) => distanceSquared(p, origin) > radius)
+    if (!cells.length) return false
   }
   return true
 }
@@ -338,6 +354,7 @@ function loadout(
   if ((occupied && !s.passengers.length) || (s.deployed && u.tags.includes('desolator'))) return null
   let primary = (elite && (d.eliteStages[heat] || (!heat && d.elite))) || u.weapons[heat] || ''
   let secondary = (elite && d.eliteSecondary) || d.secondary
+  if (u.tags.includes('carrier-plane')) secondary = ''
   if (s.passengers.length && d.passengerWeapons.length) {
     primary = passengerWeapon(rules, type, s.passengers[0]!.type, elite) || primary
   } else if (s.deployed && d.alternate) {
@@ -371,6 +388,7 @@ function loadout(
     const special = grade === 2
     const main =
       (troops && ((special && card.eliteOccupy) || card.occupy)) ||
+      (!occupied && card.alternate && ((special && card.eliteSecondary) || card.alternate)) ||
       (special && card.elite) ||
       base.weapons[0]
     if (!main) continue
@@ -378,8 +396,8 @@ function loadout(
     guns.push({
       primary: main,
       secondary: side,
-      antiAir: side,
-      demolition: '',
+      antiAir: (special && card.eliteAntiAir[0]) || card.antiAir[0] || side,
+      demolition: occupied ? '' : card.demolition,
       type: id,
       level: grade,
       seat: guns.length,
@@ -438,7 +456,7 @@ function chooseGun(w: GameWorld, e: Actor, victim: Actor, set: Loadout | null) {
   const holding = service(victim).lift?.source === e.id
   return resolveGun(surface(w), e.type, victim, position(victim), set, {
     borrowed: e.parts.control.controller !== null,
-    air: !holding && airborne(w.rules, victim),
+    air: !holding && airborne(w, victim),
     surfaced: tagged(w.rules, victim.type, 'dive')
       ? !submerged(victim, w.tick)
       : victim.parts.weapon.readyAt > w.tick,
@@ -465,7 +483,7 @@ export function canTarget(rules: ReadRules, unit: Row, victim: Row) {
   if (!set) return false
   const air = !!v?.lifted
     ? m.tractor?.target !== victim.id
-    : rules.units[victim.type]!.movement === 'air' && !v?.parked
+    : !!v?.landing || (rules.units[victim.type]!.movement === 'air' && !v?.parked)
   const permits = (gun: Loadout) => {
     const choice = resolveGun(rules, unit.type, victim, victim, gun, {
       borrowed: !!m.controlled,
@@ -509,6 +527,8 @@ function resolveGun(
     (rules.map.match?.invincibleTech && def.tags.includes('tech-site'))
   )
     return null
+  // Open-topped transports use each passenger's weapon domains.
+  type = set.type
   const unit = rules.units[type]!,
     d = rules.strategy!.products[type]!
   const primary =
@@ -530,7 +550,10 @@ function resolveGun(
       meta = rules.strategy!.weapons[id]!
     if (meta.effect === 'tractor' && !tractorTarget(rules, victim.type)) continue
     if (magnet && (meta.effect === 'tractor') === building(target)) continue
-    if (meta.effect === 'drone-repair' || (air ? !meta.air : !meta.ground)) continue
+    // RA2 C4 is reserved for structures and ship hulls. YR also permits
+    // the secondary against ground vehicles via its ground flag.
+    const demolition = id === set.demolition && (building(target) || target.marine)
+    if (meta.effect === 'drone-repair' || (air ? !meta.air : !meta.ground && !demolition)) continue
     if (def.tags.includes('wall') && !meta.breach) continue
     if (meta.effect === 'depth-charge' && !def.tags.includes('submerged')) continue
     if (
@@ -617,6 +640,14 @@ function coilCharged(w: GameWorld, e: Actor) {
   return false
 }
 
+export function rescueGrapple(w: GameWorld, e: Actor, target: Actor) {
+  const parasite = service(target).infected
+  return (
+    !!parasite &&
+    tagged(w.rules, e.type, 'dolphin') &&
+    w.rules.strategy!.products[parasite.type]?.group === 'naval'
+  )
+}
 // Only a deliberate, explicit order may keep a friendly unit as a target.
 // Autonomous scans and opportunity fire still exclude every ally.
 export function attackAllowed(w: GameWorld, e: Actor, target: Actor) {
@@ -625,6 +656,7 @@ export function attackAllowed(w: GameWorld, e: Actor, target: Actor) {
     target.id !== e.id &&
     (!allied(w.rules, e.owner, target.owner) ||
       service(e).chaosUntil > w.tick ||
+      rescueGrapple(w, e, target) ||
       (order.kind === 'attack' && order.target === target.id && order.force === true))
   )
 }
@@ -632,7 +664,7 @@ export function operational(w: GameWorld, e: Actor, currentGrid: (owner: number)
   const s = service(e),
     d = spec(w, e)
   if (
-    s.sortie ||
+    (s.sortie && (!s.sortie.caller || s.sortie.returning)) ||
     (s.factory && tagged(w.rules, e.type, 'worker')) ||
     s.frozenUntil > w.tick ||
     s.lift ||
@@ -696,13 +728,24 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       stop(e)
       s.blocked = 0
     }
+    if (s.wing || s.sortie) continue
     if (advance && e.parts.order.kind === 'idle') navigate(e, advance.target)
-    if (!unit.weapons.length && !d.secondary && !s.passengers.length) {
+    if (
+      unit.tags.includes('manual-fire') ||
+      (!unit.weapons.length && !d.secondary && !s.passengers.length)
+    ) {
       delete s.guard
       continue
     }
     if (e.parts.order.kind === 'move' && !advance) continue
-    if (s.mission && !advance && s.mission.kind !== 'gather' && s.mission.kind !== 'escort') continue
+    if (
+      s.mission &&
+      !advance &&
+      s.mission.kind !== 'gather' &&
+      s.mission.kind !== 'escort' &&
+      s.mission.kind !== 'service'
+    )
+      continue
     if (s.scanAfter > w.tick) continue
     s.scanAfter = w.tick + 5
     if (
@@ -721,8 +764,11 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       continue
     }
     const p = center(w.rules, e)
-    const hunt = !e.owner && stance(w, e) === 'hunt'
-    const patrol = s.guard || !e.owner || s.retaliation || w.rules.map.match!.playersAttackNeutral
+    const behavior = stance(w, e)
+    const hunt = behavior === 'hunt' && !!unit.speed
+    const pursue = behavior === 'pursue' || behavior === 'sight'
+    const patrol =
+      s.guard || !e.owner || pursue || s.retaliation || w.rules.map.match!.playersAttackNeutral
     const radius = (unit.sight + (s.guard ? 2 : 0)) * CELL
     const reach = hunt
       ? Infinity
@@ -761,7 +807,7 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       const choice = choose(w, e, target, set)
       if (!choice || dist < choice.meta.minimum ** 2) continue
       const max =
-        unit.speed && !s.deployed && (s.guard || !e.owner || !target.owner)
+        unit.speed && !s.deployed && (s.guard || hunt || pursue || !e.owner || !target.owner)
           ? hunt
             ? Infinity
             : Math.max(choice.range, radius)

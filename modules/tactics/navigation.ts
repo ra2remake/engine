@@ -33,7 +33,7 @@ import {
 } from './base.js'
 import type { Obstacles } from './path.js'
 import { connectedTo, canApproach, findPath, partition, stepCost, reachable } from './path.js'
-import { attackAllowed, canSee, bombardWeapon, weaponChoice } from './targeting.js'
+import { rescueGrapple, attackAllowed, canSee, bombardWeapon, weaponChoice } from './targeting.js'
 import { navigate } from './harvest.js'
 import { owned, point, packYard } from './production.js'
 
@@ -44,6 +44,30 @@ function destination(w: GameWorld, e: Actor, c: Command) {
   if (!at) return null
   const move = w.rules.units[e.type]!.movement
   const key = pointKey(w, at)
+  // Shore tiles can carry a hovercraft, but not its passengers. When a
+  // beach or a blocked landing is clicked, prefer a free land tile to a
+  // shorter path ending in the water. Do not cross disconnected cliffs.
+  if (
+    tagged(w.rules, e.type, 'heavytransport') &&
+    tagged(w.rules, e.type, 'amphibious') &&
+    terrainSpeed(surface(w), 'marine', position(e)) &&
+    !terrainSpeed(surface(w), 'marine', at)
+  ) {
+    const terrain = surface(w)
+    const occupied = new Set(new Occupation(w).obstacles(e))
+    occupied.delete(pointKey(w, position(e)))
+    const land = (p: Point) =>
+      terrainSpeed(terrain, 'track', p) && terrainSpeed(terrain, move, p) && !occupied.has(pointKey(w, p))
+    if (!land(at) || !reachable(terrain, move)(position(e), at)) {
+      const connected = connectedTo(terrain, move, [position(e)], occupied)
+      for (let n = 1; n <= 3; n++) {
+        const beach = [...ring(at, 1, 1, n)]
+          .filter((p) => land(p) && connected(p))
+          .sort((a, b) => distanceSquared(a, at) - distanceSquared(b, at))[0]
+        if (beach) return beach
+      }
+    }
+  }
   if (
     terrainSpeed(surface(w), move, at) &&
     (move === 'air' ||
@@ -139,7 +163,7 @@ function order(w: GameWorld, c: Command) {
     if (
       !target ||
       target.id === e.id ||
-      (!force && allied(w.rules, target.owner, e.owner)) ||
+      (!force && allied(w.rules, target.owner, e.owner) && !rescueGrapple(w, e, target)) ||
       !canSee(w, e.owner, target, undefined, undefined, force)
     )
       return 'INVALID_TARGET'
@@ -384,6 +408,7 @@ export const navigation: System<Tactics> = {
         !unit.speed ||
         (!e.owner && !patrol && e.parts.order.kind !== 'attack') ||
         s.deployed ||
+        s.mission?.kind === 'service' ||
         s.lift ||
         s.disabledUntil > w.tick ||
         s.frozenUntil > w.tick ||

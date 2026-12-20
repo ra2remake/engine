@@ -1,5 +1,5 @@
 import { DepositSearch } from './deposits.js'
-import { footprint, siteClear, withinBase, ring } from './foundation.js'
+import { building, footprint, siteClear, withinBase, ring } from './foundation.js'
 export { footprint, ring, building } from './foundation.js'
 import { allied, position, spawnUnit, terrainSpeed, CELL, distanceSquared } from './model.js'
 import type { GameWorld, Actor, ReadActor, ReadRules, Point } from './model.js'
@@ -72,7 +72,7 @@ export function landedEmplacement(rules: ReadRules, e: ReadActor) {
 export function occupiedCells(w: GameWorld, ignore = 0, air = false) {
   const set = air ? new Set<number>() : collapsed(w)
   for (const e of w.entities()) {
-    if (e.id === ignore || e.parts.service?.lift) continue
+    if (e.id === ignore || e.parts.missile || e.parts.service?.lift) continue
     const d = w.rules.strategy?.products[e.type]
     if ((w.rules.units[e.type]!.movement === 'air') !== air && (air || !landedEmplacement(w.rules, e)))
       continue
@@ -143,7 +143,7 @@ export function network(
     disabledBuildings = false,
     recovering = false
   for (const e of entities) {
-    if (e.owner !== id) continue
+    if (e.owner !== id || e.parts.missile || e.parts.service?.wing) continue
     const d = strategy.products[e.type]!,
       s = e.parts.service!
     counts.set(e.type, (counts.get(e.type) ?? 0) + 1)
@@ -394,7 +394,18 @@ export function emitUnit(w: GameWorld, owner: number, type: string, p: Point) {
 export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
   const remaining: Passenger[] = []
   for (const passenger of service(e).passengers) {
-    const exit = findExit(w, position(e), passenger.type, spec(w, e))
+    let exit = findExit(w, position(e), passenger.type, spec(w, e))
+    // The wreck will leave the map before movement resumes. Its cell
+    // can be the only dry exit, e.g. on a one-tile island.
+    if (!exit && e.parts.health.hp <= 0 && !building(spec(w, e))) {
+      const at = position(e),
+        movement = w.rules.units[passenger.type]!.movement
+      if (
+        terrainSpeed(surface(w), movement, at) &&
+        !occupiedCells(w, e.id, movement === 'air').has(pointKey(w, at))
+      )
+        exit = at
+    }
     if (!exit) {
       if (keepBlocked) remaining.push(passenger)
       continue
@@ -404,6 +415,7 @@ export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
       const { bomb, boarded } = passenger.charge
       service(soldier).bomb = { ...bomb, due: bomb.due + w.tick - boarded }
     }
+    if (e.parts.health.hp <= 0 && !building(spec(w, e))) service(soldier).origin = 'survivor'
     soldier.parts.health.hp = passenger.hp
     service(soldier).xp = passenger.xp
     if (passenger.disguise) service(soldier).disguise = passenger.disguise
@@ -511,7 +523,14 @@ export function surface(w: GameWorld): ReadRules {
       tiles[y] = replace(tiles[y]!, value[0]!)
       if (levels) levels[y] = replace(levels[y]!, value[1]!)
     }
-    result = { ...rules, map: { ...rules.map, tiles, ...(levels ? { levels } : {}) } }
+    // Each changed deck gets its own immutable map. The connectivity and
+    // path caches can reuse it until collapse or repair invalidates it.
+    const map = Object.freeze({
+      ...rules.map,
+      tiles: Object.freeze(tiles),
+      ...(levels ? { levels: Object.freeze(levels) } : {}),
+    })
+    result = Object.freeze({ ...rules, map })
   }
   surfaces.set(damage, result)
   return result

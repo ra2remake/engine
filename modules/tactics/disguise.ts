@@ -51,5 +51,5 @@ export function concealed(rules: ReadRules, e: ReadActor, tick: number) {
 }
 export function submerged(e: ReadActor, tick: number) {
   const hit = e.parts.service?.lastHit
-  return !hit || tick >= hit + 60
+  return tick >= (e.parts.service?.surfacedUntil ?? 0) && (!hit || tick >= hit + 60)
 }

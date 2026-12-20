@@ -1,3 +1,4 @@
+import { tagged } from './base.js'
 import { planStep, maxPlanSteps } from './plan.js'
 import type { PlanStep } from './plan.js'
 import { pullPosition } from './displacement.js'
@@ -8,7 +9,7 @@ import { lanes, specials } from './strategy.js'
 import { canonical, check, identifier, integer, record } from '../../packages/contracts/data.js'
 import type { System } from '../../packages/simulation/world.js'
 import type { GameWorld, Point, Tactics } from './model.js'
-import { CELL, DIAGONAL, inside, terrainSpeed } from './model.js'
+import { CELL, PARACHUTE_TICKS, DIAGONAL, inside, terrainSpeed } from './model.js'
 
 function validatePoint(w: GameWorld, p: Point) {
   integer(p.x, 'x')
@@ -37,6 +38,7 @@ export const validate: System<Tactics> = {
   validate(w) {
     const { rules, state } = w
     check(canonical(rules.map.players) === canonical(state.players), 'PLAYER_MISMATCH')
+    const payloads: typeof w.globals.shots = []
     const positions = new Set<string>()
     const ramps = new Map<string, number>(),
       vehicles = new Map<string, number>()
@@ -79,6 +81,8 @@ export const validate: System<Tactics> = {
             integer(ref, 'primary', 1, state.nextEntityId - 1)
           }
         integer(h.credits, 'credits')
+        if (h.oreRemainder !== undefined)
+          integer(h.oreRemainder, 'oreRemainder', 1, (rules.strategy!.depositUnitsPerLoad ?? 1) - 1)
         integer(h.passiveIncome, 'passiveIncome')
         integer(h.revealUntil, 'recon expiry')
         if (h.shroudedAt !== undefined) integer(h.shroudedAt, 'shroud tick', 1, state.nextTick)
@@ -183,7 +187,21 @@ export const validate: System<Tactics> = {
       const { position: p, health, weapon, motor, order, control } = e.parts
       validatePoint(w, p)
       const beam = e.parts.service?.lift
-      if (beam && rules.strategy) {
+      const missile = e.parts.missile
+      if (missile) {
+        const { from, launch, shot } = missile
+        validatePoint(w, from)
+        integer(launch, 'launch', 0, w.tick)
+        check(
+          !beam &&
+            rules.strategy?.weapons[shot.weapon]?.missile === e.type &&
+            order.kind === 'idle' &&
+            shot.owner === e.owner &&
+            shot.due > launch,
+          'INVALID_MISSILE',
+        )
+        payloads.push(shot)
+      } else if (beam && rules.strategy) {
         const source = w.get(integer(beam.source, 'beam.source', 1))
         validatePoint(w, beam.origin)
         validatePoint(w, beam.end)
@@ -207,6 +225,11 @@ export const validate: System<Tactics> = {
       if (d) {
         const s = e.parts.service
         check(s && s.passengers.length <= d.occupants, 'INVALID_SERVICE')
+        if (s.attacker !== undefined) integer(s.attacker, 'attacker', 1, state.nextEntityId - 1)
+        if (s.surfacedUntil !== undefined) {
+          integer(s.surfacedUntil, 'surfacedUntil', 0, w.tick + 60)
+          check(def.tags.includes('surface-on-fire'), 'INVALID_SURFACE')
+        }
         if (s.structuralBeam !== undefined) {
           const victim = w.get(s.lastTarget)
           check(
@@ -286,17 +309,28 @@ export const validate: System<Tactics> = {
         if (s.healedAt !== undefined) integer(s.healedAt, 'heal tick', 0, w.tick)
         if (s.announced !== undefined)
           check(s.announced === true && def.tags.includes('superweapon'), 'INVALID_ANNOUNCEMENT')
-        if (s.droppingUntil !== undefined) integer(s.droppingUntil, 'landing', 0, w.tick + 60)
+        if (s.droppingUntil !== undefined)
+          integer(s.droppingUntil, 'landing', 0, w.tick + PARACHUTE_TICKS)
         if (s.sortie?.approach) {
           integer(s.sortie.approach.heading, 'approach direction', 0, 7)
           integer(s.sortie.approach.start, 'approach start', 0, w.tick)
         }
         if (s.sortie) {
+          if (s.sortie.caller !== undefined) {
+            integer(s.sortie.caller, 'sortie.caller', 1, state.nextEntityId - 1)
+            check(
+              def.movement === 'air' &&
+                d.ammo > 0 &&
+                Object.values(rules.strategy!.products).some((p) => p.strikeTeam?.aircraft === e.type),
+              'INVALID_STRIKE_AIRCRAFT',
+            )
+          }
           validatePoint(w, s.sortie.target)
           validatePoint(w, s.sortie.exit)
           integer(s.sortie.range, 'sortie.range', 0)
           integer(s.sortie.until, 'sortie.until', 1)
-          check(def.movement === 'air' && def.tags.includes('recon-plane'), 'BAD_SORTIE')
+          if (!s.sortie.caller)
+            check(def.movement === 'air' && def.tags.includes('recon-plane'), 'BAD_SORTIE')
         }
         if (s.replacements) {
           check(!!d.worker && s.replacements.length <= d.workers, 'INVALID_WORKFORCE')
@@ -310,6 +344,37 @@ export const validate: System<Tactics> = {
           check(s.factory > 0, 'INVALID_EXIT')
         }
         integer(s.cargo, 'load', 0, d.storage)
+        if (s.partialLoad !== undefined)
+          integer(s.partialLoad, 'partialLoad', 1, (rules.strategy!.depositUnitsPerLoad ?? 1) - 1)
+        if (s.creditRemainder !== undefined)
+          integer(s.creditRemainder, 'creditRemainder', 1, (rules.strategy!.depositUnitsPerLoad ?? 1) - 1)
+        if (s.origin !== undefined)
+          check(s.origin === 'survivor' || s.origin === 'airdrop', 'INVALID_UNIT_ORIGIN')
+        if (s.hangar) {
+          check(d.airWing && s.hangar.length === d.airWing.size, 'INVALID_HANGAR')
+          for (const [slot, bay] of s.hangar.entries()) {
+            integer(bay.plane, 'carrier.plane', 0, state.nextEntityId - 1)
+            integer(bay.hp, 'carrier.hp', 1, rules.units[d.airWing.type]!.hp)
+            integer(bay.xp, 'carrier.xp', 0)
+            integer(bay.readyAt, 'carrier.readyAt', 0)
+            const plane = bay.plane ? w.get(bay.plane) : undefined
+            if (plane)
+              check(
+                plane.type === d.airWing.type &&
+                  plane.parts.service?.wing?.carrier === e.id &&
+                  plane.parts.service.wing.slot === slot,
+                'INVALID_CARRIER_PLANE',
+              )
+          }
+        }
+        if (s.wing) {
+          const ship = w.get(integer(s.wing.carrier, 'wing.carrier', 1, state.nextEntityId - 1))
+          const slot = integer(s.wing.slot, 'wing.slot', 0, 11)
+          check(
+            def.movement === 'air' && (!ship || ship.parts.service?.hangar?.[slot]?.plane === e.id),
+            'INVALID_WING',
+          )
+        }
         integer(s.ammo, 'ammo', 0, d.ammo)
         integer(s.charge, 'charge', 0, d.charge)
         integer(s.xp, 'experience')
@@ -385,7 +450,7 @@ export const validate: System<Tactics> = {
       const bay = d && def.tags.includes('depot') ? repairBay(p, d) : null
       for (const at of footprint(p, d ?? { width: 1, height: 1 })) {
         validatePoint(w, at)
-        if (beam) continue
+        if (beam || missile) continue
         if (rules.map.match && (def.movement !== 'air' || landed)) {
           const index = at.y * rules.map.width + at.x,
             type = rules.map.match.obstacles[index]
@@ -489,6 +554,7 @@ export const validate: System<Tactics> = {
             (!def.immune ||
               !!(
                 d &&
+                !def.tags.includes('psi-immune') &&
                 rules.units[owner.type]!.weapons.some(
                   (id) => rules.strategy!.weapons[id]!.effect === 'psi-building',
                 )
@@ -532,12 +598,16 @@ export const validate: System<Tactics> = {
             (order.force === undefined || (!!rules.strategy && order.force === true)) &&
             (!allied(rules, target.owner, e.owner) ||
               order.force === true ||
+              // A sonic rescue can finish after movement, before the order is cleared next tick.
+              (!!rules.strategy &&
+                tagged(rules, e.type, 'dolphin') &&
+                rules.strategy.products[target.type]?.group === 'naval') ||
               ((e.parts.service?.chaosUntil ?? 0) >= w.tick && !!rules.strategy)),
           'INVALID_ATTACK_TARGET',
         )
       } else check(order.kind === 'idle', 'UNKNOWN_ORDER')
     }
-    for (const shot of w.globals.shots) {
+    for (const shot of [...w.globals.shots, ...payloads]) {
       validatePoint(w, shot)
       check(
         rules.weapons[identifier(shot.weapon)] &&

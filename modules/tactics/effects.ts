@@ -10,7 +10,7 @@ import type { Network } from './base.js'
 export function blast(w: GameWorld, at: Point, radius: number, amount: number, source: number) {
   effect(w, 'weapon:impact', { ...at, source, weapon: 'area' })
   for (const e of w.entities()) {
-    if (airborne(w.rules, e)) continue
+    if (airborne(w, e)) continue
     const distance = distanceSquared(at, nearActor(w, at, e))
     if (distance > (radius * CELL) ** 2) continue
     const falloff = Math.min(radius * CELL, Math.floor(Math.sqrt(distance)))
@@ -59,6 +59,8 @@ function infest(w: GameWorld, source: Actor, victim: Actor, damage: number) {
   s.infected = {
     owner: source.owner,
     type: source.type,
+    hp: source.parts.health.hp,
+    xp: service(source).xp,
     next: w.tick + 30,
     attack: damage,
     source: source.id,
@@ -71,6 +73,21 @@ function infest(w: GameWorld, source: Actor, victim: Actor, damage: number) {
     { owner: victim.owner, entity: victim.id, ...position(victim) },
     source.owner,
   )
+}
+// A sonic pulse forces the squid back into the water. Keep its pilot
+// and health, and give the freed ship a chance to move before another grab.
+export function freeGrapple(w: GameWorld, host: Actor) {
+  const s = service(host),
+    p = s.infected
+  if (!p || w.rules.strategy!.products[p.type]?.group !== 'naval') return
+  const exit = findExit(w, position(host), p.type)
+  if (!exit) return
+  s.infected = null
+  if (house(w, p.owner).eliminated) return
+  const squid = emitUnit(w, p.owner, p.type, exit)
+  squid.parts.health.hp = p.hp ?? squid.parts.health.hp
+  service(squid).xp = p.xp ?? 0
+  squid.parts.weapon.readyAt = w.tick + 90
 }
 // Return true for a replacement effect. Additive effects continue through
 // the standard armor, distance and promotion damage calculation.
@@ -301,7 +318,7 @@ export function statuses(w: GameWorld, grids: Map<number, Network>) {
       if (hazard.radiation) continue
       for (const e of w.entities()) {
         const d = spec(w, e)
-        if (building(d) || airborne(w.rules, e) || tagged(w.rules, e.type, 'radproof')) continue
+        if (building(d) || airborne(w, e) || tagged(w.rules, e.type, 'radproof')) continue
         if (distanceSquared(position(e), hazard.at) <= (hazard.range * CELL) ** 2)
           injure(
             w,

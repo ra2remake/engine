@@ -1,5 +1,5 @@
 import { surface, shedParasite } from './base.js'
-import type { Actor, GameWorld, Point, ReadActor, ReadRules } from './model.js'
+import type { Actor, GameWorld, Point, ReadActor } from './model.js'
 import { CELL, distanceSquared, inside, position, same, stop, terrainSpeed } from './model.js'
 import {
   occupiedCells,
@@ -32,11 +32,12 @@ function land(w: GameWorld, e: Actor, at: Point, source: number, departing?: Rea
   const s = service(e)
   // A magnetic drop hits the water at speed. A Chronosphere transports a
   // vehicle intact, so only normal movement compatibility applies there.
-  const splashdown = !!s.lift && terrainSpeed(surface(w), 'marine', at) > 0
+  const dropped = !!s.lift
+  const splashdown = dropped && terrainSpeed(surface(w), 'marine', at) > 0
   delete s.lift
   s.mission = null
   s.blocked = 0
-  s.disabledUntil = Math.max(w.tick + 1, s.disabledUntil)
+  s.disabledUntil = Math.max(w.tick + (dropped ? 21 : 1), s.disabledUntil)
   const movement = w.rules.units[e.type]!.movement
   const obstacle =
     intactObstacle(w, pointKey(w, at)) ||
@@ -76,7 +77,7 @@ function land(w: GameWorld, e: Actor, at: Point, source: number, departing?: Rea
     !terrainSpeed(surface(w), w.rules.units[e.type]!.movement, at)
   let host: Actor | undefined
   for (const other of w.entities()) {
-    if (other.id === e.id || departing?.has(other.id) || airborne(w.rules, other)) continue
+    if (other.id === e.id || departing?.has(other.id) || airborne(w, other)) continue
     if (building(spec(w, other))) {
       if (same(nearActor(w, at, other), at)) host = other
     } else if (same(position(other), at)) fatalImpact(w, other, source)
@@ -124,7 +125,9 @@ export function displaceGroup(
 
 const ascent = 8,
   interval = 24
-export function airborne(rules: ReadRules, e: ReadActor) {
+export function airborne(w: GameWorld, e: ReadActor) {
+  const { rules } = w
+  if ((e.parts.service?.droppingUntil ?? 0) > w.tick) return true
   return (
     !!e.parts.service?.lift ||
     (rules.units[e.type]!.movement === 'air' && !e.parts.service?.parked && !landedEmplacement(rules, e))

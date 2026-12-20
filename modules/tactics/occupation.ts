@@ -20,6 +20,7 @@ import { injure, effect } from './combat.js'
 
 const slots = [2, 4, 3]
 export function crushable(w: GameWorld, vehicle: Actor, other: Actor) {
+  if ((service(other).droppingUntil ?? 0) > w.tick) return false
   if (allied(w.rules, other.owner, vehicle.owner) || service(other).shieldUntil > w.tick) return false
   const d = spec(w, other)
   if (d.group === 'infantry')
@@ -51,7 +52,7 @@ export class Occupation {
     for (const e of w.entities()) {
       const p = position(e),
         d = spec(w, e)
-      if (service(e).lift) continue
+      if (e.parts.missile || service(e).lift) continue
       if (w.rules.units[e.type]!.movement === 'air') {
         this.air.add(pointKey(w, p))
         if (landedEmplacement(w.rules, e)) this.ground.add(pointKey(w, p))
@@ -215,7 +216,7 @@ export function jump(
       ? cfg.chronoMinimum
       : Math.ceil(leptons / cfg.chronoDistance)
   occupation.move(e, { ...next })
-  service(e).disabledUntil = w.tick + delay
+  service(e).disabledUntil = w.tick + Math.round((delay * (cfg.chronoDelayPercent ?? 100)) / 100)
   if (e.parts.order.kind === 'move') {
     stop(e)
     if (service(e).mission?.kind === 'advance') service(e).mission = null
