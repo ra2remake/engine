@@ -17,7 +17,7 @@ type Project<S extends Schema, R, I, E> = (
   player: number,
   frame?: FrameResult,
 ) => Projection<R, I, E>
-type Reader<R, I, E> = (player: number, frame?: FrameResult) => Projection<R, I, E>
+type Reader<R, I, E> = (player: number, frame?: FrameResult, overview?: boolean) => Projection<R, I, E>
 export type Seat<R, I, E> = { input: InputPort; output: ObservationPort<R, I, E> }
 interface Access {
   player: number
@@ -52,7 +52,8 @@ export class Session<S extends Schema, R extends { id: number }, I, E> {
       for (const command of pending.commands) check(this.#queue.receive(command), 'DUPLICATE_PENDING')
     }
     this.#source = source ?? this.#queue!
-    const invoke = (reader: Reader<R, I, E>, player: number, frame?: FrameResult) => reader(player, frame)
+    const invoke = (reader: Reader<R, I, E>, player: number, frame?: FrameResult, overview?: boolean) =>
+      reader(player, frame, overview)
     if (typeof project === 'function') {
       // Arbitrary extensions only ever see detached snapshots. All seats
       // of the same frame share the cost of one snapshot.
@@ -72,10 +73,10 @@ export class Session<S extends Schema, R extends { id: number }, I, E> {
   get ended() {
     return this.#sim.ended
   }
-  observe(id: string, player: number, topics: Topic[] = ['state', 'events']) {
+  observe(id: string, player: number, topics: Topic[] = ['state', 'events'], overview = false) {
     check(this.#players.includes(player), 'UNKNOWN_PLAYER')
     const port = this.#output.register(
-      { id, player, topics },
+      { id, player, topics, overview },
       this.#access.size ? undefined : this.#prepare(),
     )
     this.#access.set(id, { player, active: true })

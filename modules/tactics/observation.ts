@@ -403,8 +403,10 @@ function context(rules: Rules, shared = false) {
 // A projector belongs to a single match. Old published data are never
 // used as scratch space, even on a late grant or seat change.
 export function createObserver(rules: Rules) {
-  const cache = context(rules, true)
-  return (s: State, player: number, frame?: FrameResult) => {
+  const seats = context(rules, true)
+  let audience: ReturnType<typeof context> | undefined
+  return (s: State, player: number, frame?: FrameResult, overview = false) => {
+    const cache = overview ? (audience ??= context(rules, true)) : seats
     if (frame && Object.isFrozen(frame) && frame.nextTick === s.nextTick && s.players.length > 1) {
       if (cache.publication?.frame !== frame) {
         cache.publication = {
@@ -415,7 +417,7 @@ export function createObserver(rules: Rules) {
         }
       }
     } else cache.publication = undefined
-    const result = project(rules, s, player, cache, frame)
+    const result = project(rules, s, player, cache, frame, overview)
     // All public and private records are now complete and sealed.
     Object.freeze(result.view.rows)
     // This numeric array has no children, and may be reused for an ally.
@@ -441,6 +443,7 @@ function project(
   player: number,
   cache: ReturnType<typeof context>,
   frame?: FrameResult,
+  overview = false,
 ): Projection<Row, Info, Signal> {
   check(s.players.includes(player), 'UNKNOWN_PLAYER')
   const { width, height } = rules.map
@@ -471,6 +474,7 @@ function project(
   const grid = own ? gridOf(player) : null
   const persistent = rules.map.match?.fogOfWar === false
   const satellite =
+      overview ||
       (persistent && !!rules.map.match?.explored && !own?.shroudedAt) ||
       !!grid?.providers.has('satellite') ||
       (own?.revealUntil ?? 0) > s.nextTick,
@@ -494,7 +498,7 @@ function project(
     ordinary: unmasked,
   } = publication?.facts ?? frameFacts(rules, s)
   const fundsPerPeriod = income[player] ?? 0
-  if (satellite || memory)
+  if (!overview && (satellite || memory))
     for (const index of jammers) {
       const actor = s.entities[index]!
       if (allied(rules, player, actor.owner) || gridOf(actor.owner).low) continue
@@ -608,7 +612,7 @@ function project(
       supply,
       demand,
       low,
-      radar,
+      radar: overview || radar,
       pads,
       aircraft,
       fundsPerPeriod,
@@ -672,7 +676,7 @@ function project(
       (!d || d.width * d.height === 1 || !mask.intersects(position(e), d.width, d.height, seen))
     )
       continue
-    const hostile = !!d && !allied(rules, player, e.owner)
+    const hostile = !overview && !!d && !allied(rules, player, e.owner)
     const cover = d && (hostile || d.camouflageDelay) ? disguise(rules, e, s.nextTick) : undefined
     let masked: { owner: number; type: string } | undefined
     if (hostile && cover && cover !== 'tree') {

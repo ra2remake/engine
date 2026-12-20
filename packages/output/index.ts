@@ -6,6 +6,7 @@ export interface Grant {
   id: string
   player: number
   topics: readonly Topic[]
+  overview?: boolean
 }
 export interface View<Row, Info> {
   readonly nextTick: number
@@ -35,7 +36,12 @@ export interface Projection<Row, Info, Signal> {
   view: View<Row, Info>
   events: readonly Signal[]
 }
-type Projector<S, R, I, E> = (state: S, player: number, frame?: FrameResult) => Projection<R, I, E>
+type Projector<S, R, I, E> = (
+  state: S,
+  player: number,
+  frame?: FrameResult,
+  overview?: boolean,
+) => Projection<R, I, E>
 
 interface Subscription<R, I, E> {
   topics: Set<Topic>
@@ -54,7 +60,7 @@ interface Entry<R, I, E> {
 // Detached projections contain plain, acyclic data. Compare them by
 // value without serializing both rows or depending on key insertion order.
 // General projectors retain the canonical validation and comparison path.
-function sameData(left: unknown, right: unknown): boolean {
+export function sameData(left: unknown, right: unknown): boolean {
   if (left === right) return true
   if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false
   if (Array.isArray(left)) {
@@ -91,11 +97,11 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
     integer(limit, 'limit', 2, 1024)
   }
 
-  #authorized(player: number, frame?: FrameResult) {
+  #authorized(player: number, frame?: FrameResult, overview = false) {
     const result =
       typeof this.project === 'function'
-        ? structuredClone(this.project(this.#state, player, frame))
-        : this.project.detached(this.#state, player, frame)
+        ? structuredClone(this.project(this.#state, player, frame, overview))
+        : this.project.detached(this.#state, player, frame, overview)
     freeze(result)
     return result
   }
@@ -110,7 +116,7 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
       grant: structuredClone(grant),
       generation: ++this.#generation,
       active: true,
-      view: this.#authorized(grant.player).view,
+      view: this.#authorized(grant.player, undefined, grant.overview).view,
       subscriptions: new Set(),
     }
     this.#entries.set(grant.id, entry)
@@ -193,8 +199,11 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
     const projections = new Map<number, Projection<Row, Info, Signal>>()
     for (const entry of this.#entries.values()) {
       const player = entry.grant.player
-      const { view, events } = projections.get(player) ?? this.#authorized(player, frame)
-      projections.set(player, { view, events })
+      // Keep unrestricted output in a separate cache from the actual seat.
+      const key = entry.grant.overview ? -player : player
+      const { view, events } =
+        projections.get(key) ?? this.#authorized(player, frame, entry.grant.overview)
+      projections.set(key, { view, events })
       const previous = entry.view
       entry.view = view
       if (!entry.subscriptions.size) continue

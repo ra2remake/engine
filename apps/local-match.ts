@@ -32,6 +32,8 @@ export interface BotPlugin {
   }
 }
 export interface Options {
+  /** Human seats are explicitly marked 'manual' on a dedicated host. */
+  multiplayer?: boolean
   controllers?: BotPlugin
   file?: Archive
   strategies?: readonly string[]
@@ -61,7 +63,8 @@ export function localMatch(
   const film = data?.kind === 'replay' ? data : undefined
   if (save) check(save.revision === botRevision, 'BOT_VERSION_INCOMPATIBLE')
   const strategies = players.map((_, i) => data?.bots[i] ?? options.strategies?.[i] ?? defaultStrategy)
-  let auto = data?.auto ?? automatic
+  const network = options.multiplayer === true
+  let auto = network ? false : (data?.auto ?? automatic)
   const first = data?.snapshot.state.nextTick ?? 0
   const replayAt = (at: Snapshot) => world.playback(at, file!.source!)
   let match = film
@@ -77,12 +80,14 @@ export function localMatch(
     return players.map((p) => session.observe('replay:' + p, p))
   }
   const seats = film ? [] : players.map((p) => match.openSeat('battle:' + p, p))
+  let allVision: ReturnType<Match['observe']> | undefined
   let outputs = film ? observers(match) : seats.map((s) => s.output)
   if (!film && !createBot)
     check(!auto && strategies.every((id) => id === 'manual'), 'CONTROLLER_REQUIRED')
   const bots = !createBot
     ? []
     : seats.map((seat, i) => {
+        if (network && strategies[i] === 'manual') return undefined
         const port = { input: seat.input, output: { query: seat.output.query } }
         const bot = createBot(strategies[i]!, port, terrain)
         integer(bot.cadence, 'bot cadence', 1)
@@ -132,8 +137,9 @@ export function localMatch(
       if (film) stop = Math.min(stop, reference[cursor]!.tick)
       else {
         for (let i = 0; i < bots.length; i++) {
-          if (!i && !auto) continue
-          const bot = bots[i]!
+          if (!network && !i && !auto) continue
+          const bot = bots[i]
+          if (!bot) continue
           if (tick % bot.cadence === 0) bot.step(tick)
           stop = Math.min(stop, tick + bot.cadence - (tick % bot.cadence))
         }
@@ -163,12 +169,20 @@ export function localMatch(
       return finished()
     },
     automated(player: number) {
-      return !!film || (!!createBot && (player !== players[0] || auto))
+      return (
+        !!film ||
+        (network
+          ? strategies[players.indexOf(player)] !== 'manual'
+          : !!createBot && (player !== players[0] || auto))
+      )
     },
     takeOver(player: number, enabled: boolean) {
-      if (!createBot || film || player !== players[0] || match.ended) return false
+      if (network || !createBot || film || player !== players[0] || match.ended) return false
       auto = enabled
       return true
+    },
+    overview() {
+      return (allVision ??= match.observe('overview', players[0]!, ['state', 'events'], true))
     },
     observe(player: number) {
       const port = outputs[players.indexOf(player)]
@@ -177,7 +191,15 @@ export function localMatch(
     },
     send(player: number, intent: PlayerIntent) {
       const seat = seats[players.indexOf(player)]
-      if (!seat || film || auto || (createBot && player !== players[0]) || match.ended) return false
+      if (
+        !seat ||
+        film ||
+        match.ended ||
+        (network
+          ? strategies[players.indexOf(player)] !== 'manual'
+          : auto || (createBot && player !== players[0]))
+      )
+        return false
       seat.input.submit(intent)
       return true
     },
@@ -249,6 +271,7 @@ export function localMatch(
       match.close()
       match = next
       outputs = ports
+      allVision = undefined
       cursor = reference.findIndex((mark) => mark.tick >= from)
       verify()
       return structuredClone(notes)

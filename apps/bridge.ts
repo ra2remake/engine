@@ -1,5 +1,24 @@
 // Wire data for the local content host. No DOM, file IO or running match.
 import type { Point } from '../modules/tactics/api.js'
+export const defaultColors = [
+  '#c2c2c2',
+  '#4b9bff',
+  '#fd4143',
+  '#dc82ff',
+  '#ffc832',
+  '#67d574',
+  '#35d6ce',
+  '#f98d53',
+  '#ff70b7',
+  '#3645de',
+  '#aa2038',
+  '#b5f035',
+  '#00845f',
+  '#a16932',
+  '#62eaff',
+  '#9835ce',
+  '#ed1697',
+]
 export interface BotType {
   owner: string
   folder: string
