@@ -1,3 +1,4 @@
+import { infantryDoor } from './foundation.js'
 import { freePad } from './airfields.js'
 import type { Actor, GameWorld, Point, ReadActor } from './model.js'
 import { facing, position, terrainSpeed, stop, same } from './model.js'
@@ -11,7 +12,7 @@ import {
   ring,
   service,
   spec,
-  startMining,
+  assignMiner,
   tagged,
 } from './base.js'
 import { driveable, footprint } from './foundation.js'
@@ -32,7 +33,9 @@ function airExit(w: GameWorld, factory: ReadActor, type: string): Door | undefin
   // Jump infantry can stand in front of the barracks for the launch.
   // A full ground perimeter must not block their independent air exit.
   let doorstep: Point | undefined
-  if (w.rules.strategy!.products[type]!.group === 'infantry') {
+  const airborneInfantry =
+    w.rules.strategy!.timing && w.rules.strategy!.products[type]!.jumpjet && infantryDoor(box)
+  if (!airborneInfantry && w.rules.strategy!.products[type]!.group === 'infantry') {
     const ground = occupiedCells(w)
     const door = box.exit
     const front = door
@@ -195,15 +198,31 @@ function release(w: GameWorld, factory: ReadActor, type: string): Door | 'cleari
   }
   const passable = (p: Point) =>
     allowed(p) && Math.abs(level(surface(w), p) - level(surface(w), origin)) <= 1
-  if (unit.group === 'infantry' && box.producers.includes('infantry')) {
+  if (unit.group === 'infantry' && infantryDoor(box)) {
     const exits = [out, ...ring(origin, box.width, box.height)].filter(passable)
     for (const target of exits) {
-      const spawn = {
-        x: Math.max(origin.x, Math.min(origin.x + box.width - 1, target.x)),
-        y: Math.max(origin.y, Math.min(origin.y + box.height - 1, target.y)),
-      }
+      const spawn =
+        same(out, target) && w.rules.strategy?.timing
+          ? at
+          : {
+              x: Math.max(origin.x, Math.min(origin.x + box.width - 1, target.x)),
+              y: Math.max(origin.y, Math.min(origin.y + box.height - 1, target.y)),
+            }
       if (!allowed(spawn)) continue
       if (!same(out, target)) return { spawn, target }
+      // 0x444D17: an AI training infantry switches to area guard. Spread
+      // the first steps over free diagonals without replacing player rallies.
+      if (
+        w.rules.strategy?.timing &&
+        w.rules.map.match?.computerPlayers?.includes(factory.owner) &&
+        !factory.parts.service?.rally
+      ) {
+        const cross = [
+          { x: spawn.x - 1, y: spawn.y + 1 },
+          { x: spawn.x + 1, y: spawn.y - 1 },
+        ].filter((q) => !inside(q) && passable(q))
+        if (cross.length) return { spawn, target: cross[w.random.below('factory:exit', cross.length)]! }
+      }
       const next = passable(ahead(out)) ? ahead(out) : clearance(w, target, origin, box, speed, traffic)
       return { spawn, target: next ?? target }
     }
@@ -293,7 +312,9 @@ export function deliver(w: GameWorld, factory: ReadActor, type: string) {
     s.pad = door.pad
     s.parked = true
   }
-  const duration = spec(w, factory).gateTime
+  const host = spec(w, factory),
+    soldier = spec(w, e)
+  const duration = host.gateTime
   if (duration) {
     const air = w.rules.units[type]!.movement === 'air'
     service(w.get(factory.id)!).gate = { start: w.tick, end: w.tick + duration, air }
@@ -302,11 +323,25 @@ export function deliver(w: GameWorld, factory: ReadActor, type: string) {
   // animation. Neither the pad nor the climb reserves a ground exit.
   if (door.pad === undefined && w.rules.units[type]!.movement === 'air') {
     s.parked = true
-    s.takeoff = {
-      start: w.tick,
-      climb: w.tick + 4,
-      end: w.tick + Math.max(10, Math.ceil((duration ?? 0) * 0.4)),
-    }
+    if (w.rules.strategy?.timing && soldier.jumpjet) {
+      s.flight = {
+        height: 0,
+        speed: 0,
+        launch: 0,
+        ...(!infantryDoor(host) ? { departing: true as const } : {}),
+      }
+    } else
+      s.takeoff = {
+        start: w.tick,
+        climb: w.tick + 4,
+        end: w.tick + Math.max(10, Math.ceil((duration ?? 0) * 0.4)),
+      }
+  }
+  if (w.rules.strategy?.timing && host.exit && soldier.group === 'infantry' && infantryDoor(host)) {
+    const offset = host.exit.offset ?? { x: 0, y: 0 }
+    if (w.rules.units[type]!.movement !== 'air') {
+      s.walk = { ...offset, slot: 0, wait: true }
+    } else if (s.flight && host.exit.offset) s.flight.origin = { ...offset }
   }
   const set = factory.parts.service!.rally
   const rally = set && terrainSpeed(surface(w), w.rules.units[type]!.movement, set) ? { ...set } : null
@@ -325,7 +360,7 @@ export function onRamp(w: GameWorld, e: Actor) {
   const building = w.get(s.factory)
   if (!building) return false
   const box = spec(w, building)
-  if (box.producers.includes('infantry') && spec(w, e).group === 'infantry') {
+  if (infantryDoor(box) && spec(w, e).group === 'infantry') {
     const p = position(e),
       at = position(building)
     return p.x >= at.x && p.x < at.x + box.width && p.y >= at.y && p.y < at.y + box.height
@@ -344,7 +379,7 @@ export function finishDeparture(w: GameWorld, e: Actor) {
       box = spec(w, base),
       p = position(base),
       door = box.exit!
-    if (box.producers.includes('infantry')) {
+    if (infantryDoor(box)) {
       const exit = findExit(w, p, e.type, box, 1)
       if (exit) {
         s.blocked = 0
@@ -377,7 +412,7 @@ export function finishDeparture(w: GameWorld, e: Actor) {
   stop(e)
   s.mission = null
   s.blocked = 0
-  if (tagged(w.rules, e.type, 'miner')) startMining(e)
+  if (tagged(w.rules, e.type, 'miner')) assignMiner(w, e)
   else if (m.rally && !same(position(e), m.rally)) e.parts.order = { kind: 'move', destination: m.rally }
 }
 export function leaveDepot(w: GameWorld, e: Actor, b: Actor) {

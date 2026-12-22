@@ -8,6 +8,28 @@ export function unitLane(d: { producers: readonly Lane[] }) {
   return d.producers.find((lane) => lane !== 'structure' && lane !== 'defense')
 }
 
+export function acceptsRally(d: { producers: readonly Lane[] }, tags: readonly string[]) {
+  return !tags.includes('yard') && (!!unitLane(d) || tags.includes('depot') || tags.includes('cloner'))
+}
+
+// Cloning vats use a barracks exit but are not producers. They must
+// never provide a build queue or contribute to the factory speed bonus.
+export function infantryDoor(d: { producers: readonly Lane[]; provides: readonly string[] }) {
+  return d.producers.includes('infantry') || d.provides.includes('cloner')
+}
+
+// The miner admits only its own workers through the dispatch column.
+export function mineDoor(origin: Point, d: Size & Pick<Product, 'worker'>, at: Point) {
+  return (
+    !!d.worker &&
+    d.width === 2 &&
+    d.height === 2 &&
+    at.x === origin.x + 1 &&
+    at.y >= origin.y &&
+    at.y <= origin.y + 1
+  )
+}
+
 export function* footprint(at: Point, size: Size) {
   for (let y = at.y; y < at.y + size.height; y++)
     for (let x = at.x; x < at.x + size.width; x++) yield { x, y }

@@ -1,3 +1,6 @@
+import { refreshSensors } from './detection.js'
+import { infantryOffset } from './walking.js'
+import { infantryPost } from './garrison.js'
 import { planning } from './planning.js'
 import { exploration, explore } from './visibility.js'
 import { check } from '../../packages/contracts/data.js'
@@ -19,7 +22,7 @@ import { productionSettlement } from './production.js'
 import { operations } from './operations.js'
 import { battleCombat } from './battle-combat.js'
 import { navigation } from './navigation.js'
-import { initializeEconomy, occupationBenefits, startMining, tagged } from './base.js'
+import { building, initializeEconomy, occupationBenefits, assignMiner, tagged } from './base.js'
 import { validate } from './validation.js'
 
 export function tacticsSetup(
@@ -55,19 +58,71 @@ export function tacticsSetup(
       if (w.rules.strategy) initializeEconomy(w)
       for (const spawn of map.spawns) {
         const actor = spawnUnit(w, spawn)
+        const strategy = w.rules.strategy
+        if (
+          strategy?.timing &&
+          (spawn.mission === 'Guard' || spawn.mission === 'Area Guard' || spawn.mission === 'Move') &&
+          actor.parts.service
+        ) {
+          const d = strategy.products[actor.type]!,
+            s = actor.parts.service
+          // The mission test precedes the independent 45-frame target
+          // scan on each tick. A tie waits for the next guard test.
+          const tower = building(d),
+            patrol = s.guard === true
+          const rate = patrol
+            ? strategy.timing.areaGuardRate
+            : tower
+              ? strategy.timing.guardAARate
+              : d.hoverAttack
+                ? strategy.timing.guardMissionRate
+                : undefined
+          if (rate && w.rules.units[actor.type]!.weapons.length && !infantryPost(w.rules, actor.type)) {
+            let pulse = w.tick + Number(spawn.mission === 'Move')
+            while (pulse <= s.scanAfter) pulse += rate + w.random.below('guard:mission', patrol ? 5 : 3)
+            s.guardAt = pulse
+            const watch = tower && d.turretRate && w.rules.units[actor.type]!.tags.includes('antiair')
+            if ((tower && !watch) || patrol) s.scanAfter = pulse
+          }
+        }
+        if (
+          strategy?.timing &&
+          strategy.products[actor.type]!.group === 'infantry' &&
+          w.rules.units[actor.type]!.movement !== 'air' &&
+          !tagged(w.rules, actor.type, 'chronojump')
+        )
+          actor.parts.service!.walk = {
+            ...infantryOffset(spawn.subcell ?? 0),
+            slot: spawn.subcell ?? 0,
+            wait: true,
+          }
         if (spawn.neutral && actor.parts.service) actor.parts.service.neutral = spawn.neutral
+        // Mission aircraft wait on the ground until given a flight order.
+        // Factory deliveries and carrier wings have separate launch state.
+        if (
+          w.rules.strategy?.timing &&
+          actor.parts.service &&
+          ((spawn.mission && spawn.mission !== 'Move' && strategy!.products[actor.type]!.jumpjet) ||
+            tagged(w.rules, actor.type, 'airport-bound') ||
+            tagged(w.rules, actor.type, 'carrier-plane'))
+        )
+          actor.parts.service.parked = true
         if (
           w.rules.strategy &&
+          spawn.mission !== 'Sleep' &&
           tagged(w.rules, actor.type, 'miner') &&
           !tagged(w.rules, actor.type, 'worker')
         )
-          startMining(actor)
+          assignMiner(w, actor)
       }
       if (w.rules.strategy)
         for (const e of w.entities()) {
           const d = w.rules.strategy.products[e.type]!
-          if (e.owner && (d.initial || d.grants.length)) occupationBenefits(w, e, e.owner, true)
+          // An assigned house alone does not start an oil derrick.
+          if (e.owner && (d.initial || d.grants.length) && !(d.needsEngineer && d.income))
+            occupationBenefits(w, e, e.owner, true)
         }
+      refreshSensors(w, true)
       explore(w, 0)
     },
   }

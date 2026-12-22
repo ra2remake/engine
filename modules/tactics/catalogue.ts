@@ -1,7 +1,7 @@
 import type { DeepReadonly } from '../../packages/contracts/data.js'
 import type { ReadRules } from './model.js'
 import type { House } from './strategy.js'
-import { lanes } from './strategy.js'
+import { lanes, priceGroups } from './strategy.js'
 import type { Network } from './base.js'
 import { price, requirements } from './base.js'
 
@@ -22,6 +22,8 @@ function dependencies(own: DeepReadonly<House>, grid: Network) {
     grid.pads,
     grid.providers.size,
   ]
+  if (grid.costBonus)
+    for (const plant of grid.costBonus) for (const group of priceGroups) data.push(plant[group])
   for (const token of grid.providers) data.push(token)
   data.push(grid.counts.size)
   for (const [id, n] of grid.counts) data.push(id, n)

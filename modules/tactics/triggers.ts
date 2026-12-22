@@ -1,8 +1,7 @@
 import { allied } from './model.js'
 import { environment, siteActions } from './environment.js'
-import { surface, house, service, spec, tagged } from './base.js'
-import { detach } from './combat.js'
-import { disengage } from './battle-combat.js'
+import { surface, house, spec, tagged } from './base.js'
+import { defeatHouse, disengage } from './battle-combat.js'
 import { check, identifier, integer } from '../../packages/contracts/data.js'
 import { triggerRegistry } from '../../packages/mod-api/triggers.js'
 import type { TriggerExtension } from '../../packages/mod-api/triggers.js'
@@ -230,50 +229,45 @@ export const victory = {
         reason: claims.size === 1 ? 'objective' : 'draw',
       }
     } else if (eliminate) {
-      const alive = new Set(
-        [...w.entities()]
-          .filter((e) => {
-            if (!w.rules.strategy) return true
-            if (
-              !e.owner ||
-              e.parts.missile ||
-              e.parts.service?.wing ||
-              e.parts.service?.sortie?.caller ||
-              house(w, e.owner).eliminated
-            )
-              return false
-            const d = spec(w, e)
-            if (d.group === 'civilian' || tagged(w.rules, e.type, 'insignificant')) return false
-            return (
-              !w.rules.map.match!.shortGame ||
-              d.group === 'structure' ||
-              d.group === 'defense' ||
-              tagged(w.rules, e.type, 'mcv')
-            )
-          })
-          .map((e) => e.owner),
-      )
+      const survivors = () =>
+        new Set(
+          [...w.entities()]
+            .filter((e) => {
+              if (!w.rules.strategy) return true
+              if (
+                !e.owner ||
+                e.parts.missile ||
+                e.parts.service?.wing ||
+                e.parts.service?.sortie?.caller ||
+                house(w, e.owner).eliminated
+              )
+                return false
+              const d = spec(w, e)
+              if (d.group === 'civilian' || tagged(w.rules, e.type, 'insignificant')) return false
+              return (
+                !w.rules.map.match!.shortGame ||
+                d.group === 'structure' ||
+                d.group === 'defense' ||
+                tagged(w.rules, e.type, 'mcv')
+              )
+            })
+            .map((e) => e.owner),
+        )
+      let alive = survivors()
       if (w.rules.strategy) {
-        for (const id of players) {
-          const h = house(w, id)
-          if (alive.has(id) || h.eliminated) continue
-          h.eliminated = true
-          w.emit('player:defeated', { owner: id })
-          for (const e of w.entities()) {
-            if (e.owner !== id || e.parts.missile) continue
-            if (e.parts.control.controller !== null) continue
-            detach(w, e)
-            if (spec(w, e).group === 'civilian') {
-              e.owner = 0
-              e.parts.control.originalOwner = 0
-              service(e).passengers = []
-              delete service(e).plan
-              e.parts.order = { kind: 'idle' }
-              e.parts.weapon.fireAt = null
-            } else w.remove(e.id)
+        // A defeated house can take the last enemy building with it.
+        // Re-evaluate survivors after each wave before declaring a winner.
+        for (;;) {
+          const defeated = players.filter((id) => !alive.has(id) && !house(w, id).eliminated)
+          for (const id of defeated) {
+            house(w, id).eliminated = true
+            w.emit('player:defeated', { owner: id })
           }
+          for (const id of defeated) defeatHouse(w, id)
+          disengage(w)
+          if (!defeated.length) break
+          alive = survivors()
         }
-        disengage(w)
       }
       const first = players.find((id) => alive.has(id))
       if (first === undefined) w.state.outcome = { winner: null, reason: 'draw' }

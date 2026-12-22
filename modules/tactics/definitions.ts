@@ -74,6 +74,17 @@ function unit(d: Record<string, unknown>, weapons: Rules['weapons']): Unit {
     thresholds.every((v, i) => !i || v > thresholds[i - 1]!),
     'INVALID_THRESHOLD_ORDER',
   )
+  let eliteThresholds: number[] | undefined
+  if (d.eliteThresholds !== undefined && thresholds.length) {
+    eliteThresholds = array(d.eliteThresholds, 'eliteThresholds').map((n) =>
+      integer(n, 'eliteThreshold', 1, 1000000),
+    )
+    check(eliteThresholds.length === ids.length, 'INVALID_ELITE_STAGE_COUNT')
+    check(
+      eliteThresholds.every((v, i, a) => i === 0 || v > a[i - 1]!),
+      'INVALID_ELITE_THRESHOLD_ORDER',
+    )
+  }
   return {
     hp: integer(d.hp, 'hp', 1, 10000000),
     armor: identifier(d.armor, 'armor'),
@@ -85,6 +96,7 @@ function unit(d: Record<string, unknown>, weapons: Rules['weapons']): Unit {
     windup: integer(d.windup ?? 0, 'windup', 0, 10000),
     weapons: ids,
     thresholds,
+    ...(eliteThresholds ? { eliteThresholds } : {}),
     rateUp: integer(d.rateUp ?? 1, 'rateUp', 1, 1000000),
     rateDown: integer(d.rateDown ?? 0, 'rateDown', 0, 1000000),
     tags: array(d.tags ?? [], 'tags').map((x) => identifier(x)),
@@ -133,7 +145,7 @@ function board(
     eliminate: bool(d.eliminate),
     diagonal: bool(d.diagonal, true),
   }
-  const occupied = new Map<number, { owner: number; count: number }>()
+  const occupied = new Map<number, { owner: number; count: number; slots: number[] }>()
   for (const raw of array(d.spawns, 'spawns')) {
     const e = object(raw, 'spawn'),
       pos = point(e, map),
@@ -147,7 +159,13 @@ function board(
     check(!existing || (foot && existing.owner === owner && existing.count < 3), 'OCCUPIED ' + index)
     check(terrain[tiles[pos.y]![pos.x]!]![spec.movement], 'IMPASSABLE_SPAWN ' + type)
     const count = foot ? (existing?.count ?? 0) + 1 : 3
-    occupied.set(index, { owner, count })
+    const slots = existing?.slots ?? []
+    const requested =
+      foot && e.subcell !== undefined ? integer(e.subcell, 'spawn.subcell', 2, 4) : undefined
+    const subcell =
+      requested && !slots.includes(requested) ? requested : [2, 3, 4].find((v) => !slots.includes(v))!
+    if (foot) slots.push(subcell)
+    occupied.set(index, { owner, count, slots })
     map.spawns.push({
       ...(typeof e.neutral === 'string' && ['neutral', 'special', 'civilian'].includes(e.neutral)
         ? { neutral: e.neutral }
@@ -155,8 +173,18 @@ function board(
       ...pos,
       type,
       owner,
-      ...(foot && count > 1 ? { subcell: count + 1 } : {}),
+      ...(foot && (count > 1 || requested) ? { subcell } : {}),
       ...(e.health !== undefined ? { health: integer(e.health, 'spawn.health', 1, 256) } : {}),
+      ...(e.mission === 'Guard' ||
+      e.mission === 'Area Guard' ||
+      e.mission === 'Move' ||
+      e.mission === 'Sleep'
+        ? { mission: e.mission }
+        : {}),
+      ...(e.veterancy !== undefined ? { veterancy: integer(e.veterancy, 'spawn.veterancy', 0) } : {}),
+      ...(e.direction !== undefined
+        ? { direction: integer(e.direction, 'spawn.direction', 0, 255) }
+        : {}),
     })
   }
   map.zones = rows(d.zones ?? {}, 'zones', (row) => point(row, map))

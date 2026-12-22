@@ -1,12 +1,14 @@
+import { copyExperience } from './veterancy.js'
 import { startsVeteran } from './strategy.js'
+import { changeDeployment } from './flight.js'
 import { survivors } from './crew.js'
-import { unitLane } from './foundation.js'
+import { acceptsRally, unitLane } from './foundation.js'
 import { DepositSearch } from './deposits.js'
 import { deliver, finishDeparture, onRamp } from './factory.js'
 import { wallLine } from './walls.js'
 import { areaAbility } from './effects.js'
 import type { Command } from '../../packages/contracts/protocol.js'
-import { lanes } from './strategy.js'
+import { lanes, queueLimit, productionBatchLimit } from './strategy.js'
 import type { House, Lane } from './strategy.js'
 import type { System } from '../../packages/simulation/world.js'
 import type { Actor, GameWorld, Point, Tactics } from './model.js'
@@ -14,13 +16,15 @@ import { position, inside, terrainSpeed, stop } from './model.js'
 import {
   surface,
   price,
+  saleRefund,
   buildingRepair,
   building,
   constructionCells,
   occupiedCells,
   level,
   pointKey,
-  clamp,
+  factoryRate,
+  productionStep,
   disembark,
   emitUnit,
   network,
@@ -47,7 +51,11 @@ export function owned(w: GameWorld, c: Command) {
   return unit?.owner === c.playerId &&
     !unit.parts.missile &&
     !service(unit).wing &&
+    !service(unit).leap &&
+    !service(unit).minePackingAt &&
     !service(unit).sortie &&
+    !service(unit).sale &&
+    service(unit).frozenUntil <= w.tick &&
     !(service(unit).factory && tagged(w.rules, unit.type, 'worker')) &&
     !service(unit).lift &&
     !house(w, c.playerId).eliminated
@@ -57,23 +65,50 @@ export function owned(w: GameWorld, c: Command) {
 function queue(w: GameWorld, c: Command) {
   const h = house(w, c.playerId)
   if (h.eliminated) return 'DEFEATED'
-  const { type, lane, index = 0 } = c.payload
+  const { type, lane, index = 0, count = 1 } = c.payload
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > productionBatchLimit)
+    return 'BAD_QUEUE'
   if (c.type === 'build:queue') {
     if (typeof type !== 'string') return 'NOT_BUILDABLE'
     const grid = gridFor(w, c.playerId)
     const reason = requirements(w.rules, h, grid, type)
     if (reason) return reason
     const d = w.rules.strategy!.products[type]!
-    const list = h.queues[d.group as Lane]
-    if (list.length >= (building(d) ? 1 : 30)) return 'QUEUE_FULL'
+    const line = d.group as Lane
+    const list = h.queues[line]
+    // One command and one announcement even for a large batch. Recheck
+    // against this tick's orders, not the client's last projected queue.
+    let amount = Math.min(count, queueLimit(line) - list.length)
+    if (amount <= 0) return 'QUEUE_FULL'
+    if (d.limit)
+      amount = Math.min(
+        amount,
+        d.limit - (grid.counts.get(type) ?? 0) - list.filter((j) => j.type === type).length,
+      )
+    if (line === 'aircraft') amount = Math.min(amount, grid.pads - grid.aircraft - list.length)
+    const cost = price(w.rules, grid, type)
     w.emit('production:accepted', { owner: c.playerId, unit: type })
-    list.push({ type, cost: price(w.rules, grid, type), paid: 0, work: 0, paused: false, stuck: false })
+    for (let i = 0; i < amount; i++)
+      list.push({ type, cost, paid: 0, work: 0, paused: false, stuck: false })
     return null
   }
   if (typeof lane !== 'string' || !lanes.includes(lane as Lane) || typeof index !== 'number')
     return 'BAD_QUEUE'
-  const list = h.queues[lane as Lane],
-    job = list[index]
+  const list = h.queues[lane as Lane]
+  if (c.type === 'build:cancel' && type !== undefined) {
+    // Resolve by type at execution time: the head may have left the
+    // factory between a right-click and its delivery over the network.
+    let removed = 0
+    for (let i = list.length - 1; i >= 0 && removed < count; i--) {
+      const job = list[i]!
+      if (job.type !== type) continue
+      h.credits += job.paid
+      list.splice(i, 1)
+      removed++
+    }
+    return removed ? null : 'NO_JOB'
+  }
+  const job = list[index]
   if (!job) return 'NO_JOB'
   if (c.type === 'build:cancel') {
     h.credits += job.paid
@@ -129,23 +164,34 @@ export function transform(w: GameWorld, e: Actor, type: string, destination?: Po
     p = position(e),
     old = spec(w, e)
   let at: Point | null = null
+  const mine = old.worker ? w.rules.strategy?.timing?.slaveMiner : undefined
   if (building(d)) {
     const origins: Point[] = []
     for (let j = 0; j < d.height; j++)
       for (let i = 0; i < d.width; i++) origins.push({ x: p.x - i, y: p.y - j })
     const offset = (a: Point) =>
       Math.abs(p.x - a.x - Math.floor(d.width / 2)) + Math.abs(p.y - a.y - Math.floor(d.height / 2))
-    origins.sort((a, b) => offset(a) - offset(b))
+    if (!mine) origins.sort((a, b) => offset(a) - offset(b))
     at = origins.find((origin) => placement(w, e.owner, type, origin, e.id, true)) ?? null
   } else {
-    at = { x: p.x + Math.floor(old.width / 2), y: p.y + Math.floor(old.height / 2) }
+    at = mine
+      ? { x: p.x, y: p.y }
+      : { x: p.x + Math.floor(old.width / 2), y: p.y + Math.floor(old.height / 2) }
     if (!terrainSpeed(surface(w), w.rules.units[type]!.movement, at))
       at = findExit(w, p, type, old, 4, e.id)
   }
   if (!at) return 'SITE_BLOCKED'
   const prev = service(e)
   const plan = prev.plan
-  if (old.worker && building(old)) {
+  // In the native slave manager a change of chassis keeps the workers
+  // in the field, including their unsettled cargo and replacement timers.
+  const followers = mine
+    ? [...w.entities()].filter(
+        (worker) =>
+          service(worker).factory === e.id && worker.type === old.worker && worker.owner === e.owner,
+      )
+    : []
+  if (old.worker && building(old) && !mine) {
     let recalled = 0
     for (const worker of w.entities()) {
       if (service(worker).factory !== e.id || worker.type !== old.worker || worker.owner !== e.owner)
@@ -171,16 +217,19 @@ export function transform(w: GameWorld, e: Actor, type: string, destination?: Po
     1,
     Math.floor((e.parts.health.hp * w.rules.units[type]!.hp) / w.rules.units[e.type]!.hp),
   )
-  if (building(old) && old.buildup && !building(d)) {
+  if (building(old) && old.buildup && !building(d) && !prev.minePackingAt) {
     const amount = Math.min(old.buildup, 24)
     s.packingUntil = w.tick + amount
     s.disabledUntil = Math.max(s.disabledUntil, s.packingUntil)
     w.emit('unit:packing', { unit: e.type, owner: e.owner, amount, ...p })
   }
   if (plan) s.plan = plan
-  s.xp = prev.xp
+  copyExperience(s, prev)
   s.cargo = prev.cargo
   s.cargoValue = prev.cargoValue
+  if (prev.gemCargo) s.gemCargo = prev.gemCargo
+  if (prev.partialLoad) s.partialLoad = prev.partialLoad
+  if (prev.creditRemainder) s.creditRemainder = prev.creditRemainder
   s.initialized = true
   if (old.worker) {
     if (prev.replacements) s.replacements = prev.replacements
@@ -193,6 +242,37 @@ export function transform(w: GameWorld, e: Actor, type: string, destination?: Po
   if (destination) next.parts.order = { kind: 'move', destination }
   if (d.buildup) s.buildUntil = w.tick + d.buildup
   if (tagged(w.rules, type, 'miner') || d.worker) s.cooldown = w.tick + 30
+  if (mine) {
+    s.crewCount = Math.min(d.workers, prev.crewCount ?? followers.length)
+    if (s.replacements && s.replacements.length > d.workers) s.replacements.length = d.workers
+    for (const worker of followers) {
+      const active = service(worker)
+      active.factory = next.id
+      if (active.mission?.kind === 'gather' && active.mission.phase === 'unloading') delete active.walk
+      stop(worker)
+      active.blocked = 0
+      active.mission = {
+        kind: 'gather',
+        target: null,
+        returning:
+          active.mineRestUntil === undefined &&
+          (!building(d) || active.cargo >= Math.max(1, spec(w, worker).storage)),
+      }
+      active.workAt = w.tick + mine.managerRate
+    }
+    if (building(d)) {
+      s.buildUntil = w.tick + mine.transformDelay
+      s.cooldown = s.buildUntil
+      s.workAt = Math.ceil(s.buildUntil / mine.managerRate) * mine.managerRate + mine.managerRate
+    } else {
+      // A mine is anchored to the same map cell in both forms.
+      s.facing = 5
+      s.hull = 160
+      s.scanAfter = w.tick + 45
+      s.cooldown = s.packingUntil ?? w.tick + 3
+      s.workAt = s.cooldown
+    }
+  }
   w.emit('unit:deployed', { entity: next.id, previous: e.id, owner: e.owner, unit: type, ...at })
   return null
 }
@@ -200,6 +280,7 @@ export function packYard(w: GameWorld, e: Actor, destination?: Point) {
   const type = spec(w, e).deploy
   if (
     !type ||
+    service(e).sale ||
     (!spec(w, e).worker && (!tagged(w.rules, e.type, 'yard') || w.rules.map.match!.redeploy === false)) ||
     e.parts.control.controller !== null
   )
@@ -217,6 +298,13 @@ function awaitingEvacuation(w: GameWorld, e: Actor) {
   )
 }
 
+function finalizeSale(w: GameWorld, e: Actor, amount: number) {
+  const owner = e.owner
+  house(w, owner).credits += amount
+  w.remove(e.id)
+  w.emit('building:sold', { unit: e.type, owner, amount, ...position(e) })
+}
+
 function unitCommand(w: GameWorld, c: Command) {
   const e = owned(w, c)
   if (!e) return 'INVALID_ACTOR'
@@ -225,8 +313,7 @@ function unitCommand(w: GameWorld, c: Command) {
   if (onRamp(w, e)) return 'EXIT_BLOCKED'
   if (c.type === 'order:rally') {
     const at = point(w, c)
-    if (!at || tagged(w.rules, e.type, 'yard') || (!unitLane(d) && !tagged(w.rules, e.type, 'depot')))
-      return 'BAD_RALLY'
+    if (!at || !acceptsRally(d, w.rules.units[e.type]!.tags)) return 'BAD_RALLY'
     s.rally = at
     return null
   }
@@ -241,6 +328,17 @@ function unitCommand(w: GameWorld, c: Command) {
   }
   if (c.type === 'order:unload') {
     if (!s.passengers.length) return 'EMPTY'
+    // Reaching the destination cell can precede touchdown by several ticks.
+    if (
+      w.rules.strategy!.timing &&
+      d.jumpjet &&
+      !d.jumpjet.balloon &&
+      (!s.parked || s.flight || s.takeoff || e.parts.order.kind === 'move')
+    ) {
+      if (e.parts.order.kind !== 'move') stop(e)
+      s.mission = { kind: 'unload', target: null }
+      return null
+    }
     disembark(w, e)
     return s.passengers.length ? 'EXIT_BLOCKED' : null
   }
@@ -254,20 +352,26 @@ function unitCommand(w: GameWorld, c: Command) {
     // Never discard an enemy tank because the new owner sold a bunker
     // before the original crew found a legal exit.
     if (awaitingEvacuation(w, e)) return 'EXIT_BLOCKED'
-    const unit = w.rules.units[e.type]!,
-      options = w.rules.strategy!,
-      h = house(w, e.owner)
-    const wall = tagged(w.rules, e.type, 'wall')
-    const amount = wall
-      ? 0
-      : Math.floor((unit.cost * e.parts.health.hp * options.refund) / (unit.hp * 100))
-    h.credits += amount
-    const owner = e.owner
+    const amount = saleRefund(w.rules, e, gridFor(w, e.owner))
     disembark(w, e, false)
     detach(w, e)
-    w.remove(e.id)
-    survivors(w, e, owner, true)
-    w.emit('building:sold', { unit: e.type, owner, amount, ...position(e) })
+    if (d.sellDelay) {
+      // Keep the foundation occupied until the reverse make sequence ends.
+      // Commit a controlled structure to this owner before releasing its link.
+      e.parts.control.originalOwner = e.owner
+      s.sale = { start: w.tick, amount }
+      s.disabledUntil = Math.max(s.disabledUntil, w.tick + d.sellDelay + 1)
+      s.repairing = false
+      delete s.repairSuppressed
+      delete s.buildUntil
+      delete s.plan
+      delete s.gate
+      s.mission = null
+      stop(e)
+    } else {
+      finalizeSale(w, e, amount)
+      survivors(w, e, e.owner, true, amount)
+    }
     return null
   }
   // A group order specifies the desired state, including for transformations
@@ -278,6 +382,8 @@ function unitCommand(w: GameWorld, c: Command) {
   const lane = unitLane(d)
   if (lane) {
     const h = house(w, e.owner)
+    if (gridFor(w, e.owner).factories.get(lane)?.[0]?.id !== e.id)
+      w.emit('production:primary', { owner: e.owner, unit: e.type, ...position(e) })
     ;(h.primary ??= {})[lane] = e.id
     return null
   }
@@ -305,6 +411,7 @@ function unitCommand(w: GameWorld, c: Command) {
   }
   stop(e)
   s.mission = null
+  if (d.deployment && w.rules.strategy!.timing) changeDeployment(s, d, w.tick, s.deployed)
   s.deployed = !s.deployed
   return null
 }
@@ -322,18 +429,7 @@ export const productionCommands = {
 }
 
 export function productionRate(w: GameWorld, grid: Network, count: number) {
-  const d = w.rules.strategy!
-  let rate = grid.low
-    ? 10 *
-      clamp(
-        Math.floor((200 * grid.supply) / Math.max(1, grid.demand)) - 100,
-        d.lowPowerMin,
-        d.lowPowerMax,
-      )
-    : 1000
-  for (let i = 1; i < count && rate < 20000; i++)
-    rate = Math.min(20000, Math.floor((rate * 100) / d.multipleFactory))
-  return rate
+  return factoryRate(w.rules, grid, count)
 }
 // A temporary shutdown pauses production. A missing prerequisite
 // cancels every affected job, including those behind a paused first job.
@@ -367,11 +463,13 @@ function reconcile(w: GameWorld, id: number, h: House, grid: Network) {
 
 // Capture, mind control and combat can remove prerequisites after the
 // production phase. Settle those houses without advancing work twice.
+import { refreshSensors } from './detection.js'
 export const productionSettlement: System<Tactics> = {
   id: 'strategy:settlement',
   version: '1',
   after: ['objectives:events'],
   update(w) {
+    refreshSensors(w)
     let affected: Set<number> | undefined
     for (const { type, data } of w.events) {
       if (type === 'unit:destroyed') {
@@ -421,8 +519,16 @@ function produce(w: GameWorld, id: number, h: House, lane: Lane, grid: Network) 
   const full = d.time * 1000
   if (job.paused) return
   if (job.work < full) {
-    const next = Math.min(full, job.work + productionRate(w, grid, factories.length))
-    const paid = Math.floor((job.cost * next) / full)
+    const { ticks, work: next, paid } = productionStep(w.rules, grid, job, factories.length)
+    if (d.factoryTiming) {
+      const elapsed = (job.stageTicks ?? 0) + 1
+      if (elapsed < ticks) {
+        job.stageTicks = elapsed
+        return
+      }
+      // An unaffordable stage is retried on the next timer expiration.
+      delete job.stageTicks
+    }
     job.stuck = paid - job.paid > h.credits
     if (job.stuck) return
     h.credits -= paid - job.paid
@@ -448,12 +554,15 @@ function produce(w: GameWorld, id: number, h: House, lane: Lane, grid: Network) 
         if (
           clone.owner !== id ||
           !tagged(w.rules, clone.type, 'cloner') ||
-          service(clone).disabledUntil > w.tick
+          service(clone).disabledUntil > w.tick ||
+          service(clone).frozenUntil > w.tick ||
+          !!service(clone).sale ||
+          (service(clone).buildUntil ?? 0) > w.tick
         )
           continue
         const copy = deliver(w, clone, job.type)
         if (copy && copy !== 'clearing') {
-          service(copy).xp = service(e).xp
+          copyExperience(service(copy), service(e))
           h.built++
         }
       }
@@ -479,6 +588,12 @@ export function production(w: GameWorld, grids: Map<number, Network>) {
     const d = spec(w, e),
       s = service(e),
       h = house(w, e.owner)
+    if (s.sale) {
+      const elapsed = w.tick - s.sale.start
+      if (elapsed === 2) survivors(w, e, e.owner, true, s.sale.amount)
+      if (elapsed >= d.sellDelay!) finalizeSale(w, e, s.sale.amount)
+      continue
+    }
     if (w.tick % 15 === 0 && awaitingEvacuation(w, e)) disembark(w, e)
     if (s.packingUntil && s.packingUntil <= w.tick) delete s.packingUntil
     if (s.gate && s.gate.end <= w.tick) delete s.gate

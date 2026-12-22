@@ -1,3 +1,5 @@
+import { emptyPost, infantryPost } from './garrison.js'
+import { assignedExperience } from './veterancy.js'
 import { partners } from './strategy.js'
 import { initialService } from './strategy.js'
 import type { Strategy, MatchOptions, Economy, Service } from './strategy.js'
@@ -17,6 +19,12 @@ export type Spawn = Point & {
   owner: number
   health?: number
   subcell?: number
+  /** Mission-file percentages. 100 is veteran, 200 is elite. */
+  veterancy?: number
+  /** Clockwise, 0 north and 64 east. */
+  direction?: number
+  /** Initial mission from a map file. Commands replace this state. */
+  mission?: 'Guard' | 'Area Guard' | 'Sleep' | 'Move'
 }
 export interface Weapon {
   damage: number
@@ -29,6 +37,13 @@ export interface Weapon {
   edgePercent: number
   verses: Record<string, number>
 }
+export interface Spool {
+  stage: number
+  at: number
+  next: number
+  active: boolean
+}
+
 export interface Unit {
   hp: number
   armor: string
@@ -40,6 +55,7 @@ export interface Unit {
   windup: number
   weapons: string[]
   thresholds: number[]
+  eliteThresholds?: number[]
   rateUp: number
   rateDown: number
   tags: string[]
@@ -93,12 +109,21 @@ export interface Parts {
   position: Point
   health: { hp: number }
   service?: Service
-  missile?: { from: Point; launch: number; shot: Shell }
+  missile?: {
+    from: Point
+    launch: number
+    shot: Shell
+    heading?: number
+    second?: true
+    offset?: Point
+    targetHeight?: number
+  }
   motor: { credit: number; next: Point | null }
   order: Order
-  weapon: { readyAt: number; fireAt: number | null; heat: number }
+  weapon: { readyAt: number; fireAt: number | null; heat: number; spool?: Spool }
   control: {
     controller: number | null
+    warped?: true
     originalOwner: number
     links: number[]
     overloadAt: number | null
@@ -106,15 +131,24 @@ export interface Parts {
 }
 export interface Shell extends Point {
   source: number
+  seat?: number
   owner: number
   weapon: string
   due: number
   target?: number
   intended?: number
+  wave?: { from: Point; age: number }
+  pursuit?: import('./trajectory.js').Pursuit
+  /** A world-space impact point fixed at release, measured in leptons. */
+  blast?: import('./trajectory.js').BlastPoint
   fragment?: true
   deathExplosion?: true
-  special?: 'storm' | 'strike' | 'control'
+  deathDamage?: number
+  planeWreck?: true
+  special?: 'storm' | 'strike' | 'control' | 'mutate'
   multiplier?: number
+  prismCount?: number
+  bunkerDamage?: number
   air?: boolean
 }
 export interface Globals {
@@ -146,13 +180,20 @@ export function facing(from: Point, to: Point) {
   if (Math.abs(y) * 2 < Math.abs(x)) return x > 0 ? 2 : 6
   return y > 0 ? (x > 0 ? 3 : 5) : x > 0 ? 1 : 7
 }
+// A bunker retains the sight of the vehicle standing on its foundation.
+// Do not extend its sensors, disguise recognition, or firing range.
+export function sightOf(rules: ReadRules, actor: ReadActor) {
+  const unit = rules.units[actor.type]!
+  const driver = actor.parts.service?.bunker && actor.parts.service.passengers[0]
+  return driver ? Math.max(unit.sight, rules.units[driver.type]!.sight) : unit.sight
+}
 export function stage(unit: DeepReadonly<Unit>, heat: number): number {
   const next = unit.thresholds.findIndex((t) => heat < t)
   return next < 0 ? Math.max(0, unit.weapons.length - 1) : next
 }
 export function weaponFor(rules: ReadRules, actor: ReadActor) {
   const unit = rules.units[actor.type]!
-  const id = unit.weapons[stage(unit, actor.parts.weapon.heat)]
+  const id = unit.weapons[actor.parts.weapon.spool?.stage ?? stage(unit, actor.parts.weapon.heat)]
   return id ? rules.weapons[id] : undefined
 }
 export function terrainSpeed(rules: ReadRules, movement: string, p: Point) {
@@ -171,16 +212,51 @@ export function terrainSpeed(rules: ReadRules, movement: string, p: Point) {
   }
   return rules.terrain[rules.map.tiles[p.y]![p.x]!]![movement] ?? 0
 }
+import { initialCloak } from './disguise.js'
 export function spawnUnit(w: GameWorld, s: Spawn): Actor {
   const u = w.rules.units[s.type]!
   const delay = w.rules.strategy?.products[s.type]?.camouflageDelay
-  return w.spawn(s.type, s.owner, {
+  const actor = w.spawn(s.type, s.owner, {
     position: { x: s.x, y: s.y },
     health: { hp: s.health === undefined ? u.hp : Math.max(1, Math.floor((s.health * u.hp) / 256)) },
     ...(w.rules.strategy
       ? {
           service: {
-            ...initialService(w.rules.strategy.products[s.type]!),
+            ...initialService(w.rules.strategy.products[s.type]!, !!w.rules.strategy.timing),
+            ...(w.rules.strategy.timing &&
+            (w.rules.strategy.products[s.type]!.airWing ||
+              [...u.weapons, w.rules.strategy.products[s.type]!.secondary].some(
+                (k) => w.rules.strategy!.weapons[k]?.flight?.course?.initialPitch !== undefined,
+              ))
+              ? { deckPhase: w.tick % 10 }
+              : {}),
+            ...(u.tags.includes('stealth') && w.rules.strategy.timing
+              ? initialCloak(
+                  w.tick,
+                  w.rules.strategy.cloakingStages ?? 9,
+                  w.rules.strategy.products[s.type]!.cloakingSpeed ?? 1,
+                )
+              : {}),
+            ...(s.mission === 'Guard' && w.rules.strategy.timing
+              ? {
+                  scanAfter: w.tick + 45,
+                  ...(u.tags.includes('default-area-guard') ? { guard: false } : {}),
+                }
+              : {}),
+            ...(s.mission === 'Move' && w.rules.strategy.timing
+              ? { scanAfter: w.tick + 45, guard: u.tags.includes('default-area-guard') }
+              : {}),
+            ...(s.mission === 'Area Guard' ? { guard: true as const, scanAfter: w.tick + 45 } : {}),
+            ...(s.mission === 'Sleep' ? { sleeping: true as const } : {}),
+            ...(s.veterancy
+              ? assignedExperience(s.veterancy, Math.max(1, u.cost) * w.rules.strategy.veteranRatio)
+              : {}),
+            ...(s.direction !== undefined
+              ? {
+                  facing: ((s.direction + 16) >>> 5) & 7,
+                  ...(w.rules.strategy.products[s.type]!.turnRate ? { hull: s.direction } : {}),
+                }
+              : {}),
             ...(delay ? { coverAt: w.tick + delay } : {}),
             subcell: w.rules.strategy.products[s.type]!.group === 'infantry' ? (s.subcell ?? 2) : 0,
           },
@@ -191,13 +267,17 @@ export function spawnUnit(w: GameWorld, s: Spawn): Actor {
     weapon: { readyAt: w.tick, fireAt: null, heat: 0 },
     control: { controller: null, originalOwner: s.owner, links: [], overloadAt: null },
   })
+  if (infantryPost(w.rules, s.type)) emptyPost(w, actor)
+  return actor
 }
 // Preserve progress separately from route reservations while firing from a standstill.
 export function haltForAttack(e: Actor) {
   const { motor, service } = e.parts
   if (service && motor.next && motor.credit)
     service.halt = { from: { ...position(e) }, to: { ...motor.next }, credit: motor.credit }
+  const pivot = service?.bow
   stop(e)
+  if (service && pivot !== undefined) service.bow = pivot
 }
 export function stop(e: Actor) {
   if (e.parts.service) {
@@ -206,7 +286,21 @@ export function stop(e: Actor) {
     s.goal = ''
     s.retryAt = 0
     delete s.yielding
+    delete s.throttle
+    delete s.driveTurn
+    delete s.bow
+    delete s.sleeping
+    delete s.ascendAt
+    delete s.guardAt
+    delete s.deckReady
+    delete s.hoverThrottle
+    if (s.flight) {
+      delete s.flight.steering
+      delete s.flight.disc
+    }
     if (s.structuralBeam) delete s.structuralBeam
+    if (s.prismHelpers) delete s.prismHelpers
+    if (s.chargeTarget) delete s.chargeTarget
     s.automatic = false
     s.burst = 0
   }

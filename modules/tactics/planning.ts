@@ -26,7 +26,7 @@ function direct(handler: Handler): Handler {
     const guard = s.guard
     delete s.guard
     const error = handler(w, c)
-    if (error && guard) s.guard = guard
+    if (error && guard !== undefined) s.guard = guard
     if (error && previous) s.plan = previous
     return error
   }
@@ -98,12 +98,14 @@ function busy(w: GameWorld, e: Actor, plan: UnitPlan) {
     return true
   if (!plan.active) return false
   switch (plan.active.type) {
+    case 'order:unload':
+      return m?.kind === 'unload'
     case 'order:guard':
       return !!s.guard
     case 'order:move':
       return o.kind === 'move' || m?.kind === 'exit'
     case 'order:advance':
-      return m?.kind === 'advance'
+      return spec(w, e).preventAttackMove ? o.kind === 'move' : m?.kind === 'advance'
     case 'order:attack':
       return (
         (o.kind === 'attack' && !s.automatic && o.target === plan.active.args.target && s.blocked < 6) ||
@@ -122,8 +124,16 @@ function busy(w: GameWorld, e: Actor, plan: UnitPlan) {
     case 'order:harvest':
     case 'order:return':
       return m?.kind === 'gather'
+    case 'order:disguise':
+      return m?.kind === 'kit'
     case 'order:enter':
-      return m?.kind === 'enter' || m?.kind === 'rearm' || m?.kind === 'gather' || m?.kind === 'service'
+      return (
+        m?.kind === 'kit' ||
+        m?.kind === 'enter' ||
+        m?.kind === 'rearm' ||
+        m?.kind === 'gather' ||
+        m?.kind === 'service'
+      )
     case 'order:repair':
       return s.repairing && e.parts.health.hp < w.rules.units[e.type]!.hp
     default:

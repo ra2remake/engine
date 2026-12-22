@@ -1,19 +1,28 @@
+import { onRail } from './base.js'
+import { airbornePosition } from './trajectory.js'
+import { sensorContact } from './detection.js'
+import { movingCenter } from './travel.js'
 import type { Row } from './observation.js'
+import { refreshEstimate, reserveHit, targetWeight } from './estimate.js'
 import { airborne } from './displacement.js'
+import { routePoint } from './layers.js'
 import { submerged, disguise, concealed, recognizesUniform, pursuesSpy } from './disguise.js'
-import { nearestBridge, passengerWeapon, tractorTarget } from './interaction.js'
+import { canCharge, chargers, nearestBridge, passengerWeapon, tractorTarget } from './interaction.js'
 import { exploredCell } from './visibility.js'
 import { Vicinity } from './spatial.js'
 import { allied } from './model.js'
 import type { GameWorld, Actor, ReadActor, ReadRules, Point } from './model.js'
-import { CELL, distanceSquared, position, stage, stop, haltForAttack } from './model.js'
+import { CELL, distanceSquared, position, sightOf, stage, stop, haltForAttack } from './model.js'
 import {
   surface,
+  airHeight,
+  level,
   footprint,
   pointKey,
   building,
   house,
   gridFor,
+  psychicSonar,
   center,
   nearActor,
   nearest,
@@ -24,9 +33,23 @@ import {
 import type { Network } from './base.js'
 import { navigate } from './harvest.js'
 
+import { infantryPost } from './garrison.js'
+import { bunkerOrigin, bunkerBonusAt } from './bunker.js'
 import { rank, experienceLevel } from './veterancy.js'
 export { rank } from './veterancy.js'
-export function detection(
+// Fallback for rules without cell counters and for non-cloaking divers.
+export function detects(
+  rules: ReadRules,
+  viewer: ReadActor,
+  victim: ReadActor,
+  masked: boolean,
+  online: boolean,
+  squared: number,
+) {
+  const radius = detection(rules, viewer, victim, masked, online)
+  return (!masked || radius > 0) && squared <= (radius * CELL) ** 2
+}
+function detection(
   rules: ReadRules,
   viewer: ReadActor,
   victim: ReadActor,
@@ -34,7 +57,12 @@ export function detection(
   sensorOnline = true,
 ) {
   const sight = rules.units[viewer.type]!.sight
-  if (masked) return tagged(rules, viewer.type, 'detect-disguise') ? sight : 0
+  if (masked)
+    return tagged(rules, viewer.type, 'detect-disguise')
+      ? sensorOnline
+        ? (rules.strategy!.products[viewer.type]!.detectDisguiseRange ?? sight)
+        : 0
+      : 0
   if (tagged(rules, victim.type, 'dive'))
     return sensorOnline && tagged(rules, viewer.type, 'radar')
       ? Math.max(sight, rules.strategy!.products[viewer.type]!.sensors)
@@ -65,8 +93,9 @@ export function canSee(
   viewer?: ReadActor,
   area?: () => Vicinity,
   force = false,
-) {
+): boolean {
   const target = 'parts' in subject ? subject : undefined
+  if (target?.parts.service?.leap || target?.parts.service?.mineRestUntil !== undefined) return false
   if (
     target &&
     (allied(w.rules, target.owner, owner) ||
@@ -79,8 +108,13 @@ export function canSee(
   const at = 'parts' in subject ? position(subject) : subject
   const cover = target && disguise(w.rules, target, w.tick)
   if (!force && cover && cover !== 'tree' && allied(w.rules, owner, cover.owner)) {
-    // A scan, an ally's dog or a satellite never grants this attacker a
-    // licence to fire on a soldier wearing a friendly uniform.
+    // Cell counters identify the spy to the house. Personal recognition
+    // still belongs only to the dog or mind controller looking at it.
+    if (
+      w.rules.strategy?.timing &&
+      sensorContact(w.rules, w.globals.economy!.detectors, owner, at, [], true)
+    )
+      return canSee(w, owner, at, viewer, area)
     return (
       !!viewer &&
       viewer.owner === owner &&
@@ -91,12 +125,12 @@ export function canSee(
   const masked = cover === 'tree'
   const hidden = target && (masked || concealed(w.rules, target, w.tick))
   const diving = !!target && tagged(w.rules, target.type, 'dive')
+  if (diving && owner && psychicSonar(w.rules, gridFor(w, owner), at)) return true
   // The attacking unit is its own spotter for most direct shots. In a
   // firefight this avoids scanning every temporary flash from every gun.
   if (viewer && owner && viewer.owner === owner && !hidden && !diving) {
     const p = center(w.rules, viewer)
-    if (distanceSquared(p, nearest(p, at, d)) <= (w.rules.units[viewer.type]!.sight * CELL) ** 2)
-      return true
+    if (distanceSquared(p, nearest(p, at, d)) <= (sightOf(w.rules, viewer) * CELL) ** 2) return true
   }
   // Once the whole map is explored, only a live jammer can obscure
   // a normal contact. The phase-local index includes all gap generators.
@@ -122,27 +156,40 @@ export function canSee(
       distanceSquared(scan.target, nearest(scan.target, at, d)) <= (scan.range * CELL) ** 2
     )
       return true
+  if (
+    owner &&
+    target &&
+    hidden &&
+    w.rules.strategy?.timing &&
+    (masked || tagged(w.rules, target.type, 'stealth') || target.parts.service?.cloak)
+  ) {
+    const observers = masked ? [] : (area?.().viewers(at) ?? Array.from(w.entities()))
+    return (
+      sensorContact(w.rules, w.globals.economy!.detectors, owner, at, observers, masked) &&
+      canSee(w, owner, at, viewer, area)
+    )
+  }
   // A forced shot may target an apparent soldier in view. A tree carries
   // no selectable id and can only be shelled at its projected cell.
   const sees = (ally: ReadActor) => {
-    if (ally.parts.missile) return false
+    if (ally.parts.missile || ally.parts.service?.mineRestUntil !== undefined) return false
     const p = center(w.rules, ally)
-    const rad =
-      target && (hidden || diving)
-        ? detection(
-            w.rules,
-            ally,
-            target,
-            masked,
-            !tagged(w.rules, ally.type, 'radar') ||
-              !!(
-                ally.owner &&
-                (ally.parts.service?.disabledUntil ?? 0) <= w.tick &&
-                !gridFor(w, ally.owner).low
-              ),
-          )
-        : w.rules.units[ally.type]!.sight
-    return (!masked || rad > 0) && distanceSquared(p, nearest(p, at, d)) <= (rad * CELL) ** 2
+    const squared = distanceSquared(p, nearest(p, at, d))
+    if (target && hidden)
+      return detects(
+        w.rules,
+        ally,
+        target,
+        masked,
+        !tagged(w.rules, ally.type, 'radar') ||
+          !!(
+            ally.owner &&
+            (ally.parts.service?.disabledUntil ?? 0) <= w.tick &&
+            !gridFor(w, ally.owner).low
+          ),
+        squared,
+      )
+    return squared <= (sightOf(w.rules, ally) * CELL) ** 2
   }
   // An attacking unit is usually its own spotter. Other observers are
   // still needed for long-range weapons and detecting hidden targets.
@@ -156,7 +203,9 @@ export function canSee(
           (behavior === 'pursue' && order.kind === 'attack' && order.target === target?.id)))
     )
   }
-  if (viewer?.parts.service?.guard && !hidden) {
+  // Area Guard extends the search, never the observer's sight in
+  // the native rules. A separate spotter or revealed map can supply it.
+  if (!w.rules.strategy?.timing && viewer?.parts.service?.guard && !hidden) {
     const pos = center(w.rules, viewer)
     if (
       distanceSquared(pos, nearest(pos, at, d)) <=
@@ -165,10 +214,14 @@ export function canSee(
       return true
   }
   if (!owner) return false
-  if (viewer && viewer.owner === owner && sees(viewer)) return true
+  // Sensors mark contacts, they do not uncover unexplored cells. The
+  // source of ordinary vision can be a different ally from the sonar.
+  const located = () =>
+    !hidden || masked || !w.rules.strategy?.timing || canSee(w, owner, at, viewer, area)
+  if (viewer && viewer.owner === owner && sees(viewer)) return located()
   const index = area?.()
   const viewers = index?.viewers(at, d.width, d.height) ?? w.entities()
-  for (const ally of viewers) if (allied(w.rules, ally.owner, owner) && sees(ally)) return true
+  for (const ally of viewers) if (allied(w.rules, ally.owner, owner) && sees(ally)) return located()
   if (hidden) return false
   const match = w.rules.map.match!
   const memory = w.globals.economy!.exploration?.[owner]
@@ -329,8 +382,9 @@ function armament(w: GameWorld, e: Actor): Loadout | null {
     e.type,
     service(e),
     rank(w.rules, e),
-    stage(w.rules.units[e.type]!, e.parts.weapon.heat),
-    tagged(w.rules, e.type, 'tesla') && coilCharged(w, e),
+    e.parts.weapon.spool?.stage ?? stage(w.rules.units[e.type]!, e.parts.weapon.heat),
+    tagged(w.rules, e.type, 'overpowerable') && !!spec(w, e).secondary && coilCharged(w, e),
+    !service(e).bunker || w.tick >= bunkerBonusAt(service(e).bunker!),
   )
 }
 interface FiringState {
@@ -345,6 +399,7 @@ function loadout(
   level: number,
   heat: number,
   boosted: boolean,
+  linked = true,
 ): Loadout | null {
   const cfg = rules.strategy!,
     d = cfg.products[type]!,
@@ -380,37 +435,54 @@ function loadout(
   const troops = occupied && !bunker
   const guns: Loadout[] = []
   if (!occupied && set.primary) guns.push(set)
-  for (const passenger of s.passengers) {
+  for (const [seat, passenger] of s.passengers.entries()) {
     const id = passenger.type,
       card = cfg.products[id]!,
       base = rules.units[id]!
-    const grade = experienceLevel(rules, id, passenger.xp)
+    const grade = experienceLevel(rules, id, passenger)
     const special = grade === 2
+    const step = bunker ? heat : 0
+    const slot = occupied ? undefined : card.openTransportWeapon
+    // Retail RA2 assigns AlliedOccupyW/SovietOccupyW to the building.
+    // YR moved this selection to the individual occupier and added a
+    // fixed range. One RA2 site (CAMSC09) defines only the primary gun.
+    const emplacement =
+      troops && card.occupySlot !== undefined && ((card.occupySlot === 1 && secondary) || primary)
     const main =
       (troops && ((special && card.eliteOccupy) || card.occupy)) ||
-      (!occupied && card.alternate && ((special && card.eliteSecondary) || card.alternate)) ||
-      (special && card.elite) ||
-      base.weapons[0]
-    if (!main) continue
-    const side = troops || card.alternate ? '' : (special && card.eliteSecondary) || card.secondary
+      emplacement ||
+      (slot === 1 && ((special && card.eliteSecondary) || card.alternate || card.secondary)) ||
+      (special && (card.eliteStages[step] || card.elite)) ||
+      base.weapons[step]
+    const permits = (name: string) => occupied || cfg.weapons[name]?.fireInTransport !== false
+    if (!main || !permits(main)) continue
+    const alt =
+      troops || slot !== undefined || card.alternate
+        ? ''
+        : (special && card.eliteSecondary) || card.secondary
+    const side = permits(alt) ? alt : ''
     guns.push({
       primary: main,
       secondary: side,
-      antiAir: (special && card.eliteAntiAir[0]) || card.antiAir[0] || side,
-      demolition: occupied ? '' : card.demolition,
+      antiAir: (special && card.eliteAntiAir[step]) || card.antiAir[step] || side,
+      demolition: occupied || slot !== undefined ? '' : card.demolition,
       type: id,
       level: grade,
-      seat: guns.length,
-      damage: troops ? cfg.occupyDamage : bunker ? cfg.bunkerDamage : cfg.openDamage,
-      interval: troops ? cfg.occupyRof : bunker ? cfg.bunkerRof : 100,
+      seat: occupied ? guns.length : seat,
+      damage: troops ? cfg.occupyDamage : bunker ? (linked ? cfg.bunkerDamage : 100) : cfg.openDamage,
+      interval: troops ? cfg.occupyRof : bunker && linked ? cfg.bunkerRof : 100,
       fixed: troops ? cfg.occupyRange * CELL : 0,
       bonus:
         (troops
           ? cfg.occupyRange
             ? Math.floor((Math.max(d.width, d.height) - 1) / 2)
-            : 2
+            : emplacement
+              ? 0
+              : 2
           : bunker
-            ? cfg.bunkerRange
+            ? linked
+              ? cfg.bunkerRange
+              : 0
             : cfg.openRange) * CELL,
     })
   }
@@ -428,15 +500,61 @@ function maximumRange(w: GameWorld, set: Loadout): number {
     if (id) max = Math.max(max, w.rules.weapons[id]!.range)
   return effectiveRange(set, max)
 }
+// 0x707e60. Area Guard doubles the configured radius, falling back to
+// the longer of both weapon slots (even if one is a virtual scanner).
+// A deployed alternate is not in the current firing loadout.
+function patrolRadius(w: GameWorld, e: Actor, set: Loadout) {
+  const d = spec(w, e)
+  const range = d.guardRange
+    ? d.guardRange * CELL
+    : Math.max(
+        maximumRange(w, set),
+        (d.scannerRange ?? 0) * CELL,
+        d.alternate ? w.rules.weapons[d.alternate]!.range : 0,
+      )
+  return Math.min(16 * CELL, range * 2)
+}
 export function weaponChoice(w: GameWorld, e: Actor, victim: Actor) {
   return choose(w, e, victim, armament(w, e))
 }
+// A 12-cell Patriot reaches ten full cells horizontally at a height
+// of 1500 leptons. Use this same limit for acquisition, closing and
+// firing. Preserve the horizontal guard radius as a separate limit.
+function antiAirRange(w: GameWorld, e: Actor, target: Actor, range: number) {
+  const s = service(target),
+    d = spec(w, target)
+  if (
+    !w.rules.strategy!.timing ||
+    !(s.lift?.course || target.parts.missile || d.fixedWing || d.jumpjet || s.droppingUntil)
+  )
+    return range
+  const from = position(e),
+    to = position(target)
+  const altitude =
+    (level(w.rules, to) - level(w.rules, from)) * 104 +
+    airHeight(w, target) -
+    (airborne(w, e) ? airHeight(w, e) : (service(e).hover?.height ?? 0))
+  const radius = range ** 2 - (100 * altitude) ** 2
+  return radius >= 0 ? Math.floor(Math.sqrt(radius)) : -1
+}
+
+// Off-map flights, carrier wings and discs have a continuous horizontal
+// coordinate independent of their reserved cell.
+export function targetDistanceSquared(w: GameWorld, from: Point, target: ReadActor, aim: Point) {
+  const s = target.parts.service
+  const course = target.parts.missile
+    ? airbornePosition(target, w)
+    : (s?.sortie?.course ?? s?.wing?.course ?? s?.flight?.fighter ?? s?.flight?.disc ?? s?.lift?.course)
+  if (!course) return distanceSquared(from, aim)
+  return ((from.x * 256 - course.x) ** 2 + (from.y * 256 - course.y) ** 2) * 10000
+}
+
 function choose(w: GameWorld, e: Actor, victim: Actor, set: Loadout | null) {
   if (!set?.crew) return chooseGun(w, e, victim, set)
   const crew = set.crew
   const start = (service(e).gunner ?? 0) % crew.length
   const p = center(w.rules, e),
-    dist = distanceSquared(p, nearActor(w, p, victim))
+    dist = targetDistanceSquared(w, p, victim, nearActor(w, p, victim))
   let first = null,
     ready = null,
     shooters = 0
@@ -453,54 +571,138 @@ function choose(w: GameWorld, e: Actor, victim: Actor, set: Loadout | null) {
   return ready ?? first
 }
 function chooseGun(w: GameWorld, e: Actor, victim: Actor, set: Loadout | null) {
-  const holding = service(victim).lift?.source === e.id
-  return resolveGun(surface(w), e.type, victim, position(victim), set, {
+  if (onRail(w, victim)) return null
+  if (set && set.type === e.type && set.secondary && canCharge(w.rules, e, victim)) {
+    const id = set.secondary,
+      weapon = w.rules.weapons[id]!,
+      meta = w.rules.strategy!.weapons[id]!
+    return { id, weapon, meta, range: weapon.range, air: false, load: set, shooters: 1 }
+  }
+  const beam = service(victim).lift
+  const holding = beam?.source === e.id && beam.course?.released === undefined
+  const gun = resolveGun(surface(w), e.type, victim, position(victim), set, {
     borrowed: e.parts.control.controller !== null,
     air: !holding && airborne(w, victim),
     surfaced: tagged(w.rules, victim.type, 'dive')
       ? !submerged(victim, w.tick)
-      : victim.parts.weapon.readyAt > w.tick,
+      : (w.rules.strategy!.timing && tagged(w.rules, victim.type, 'submerged')) ||
+        victim.parts.weapon.readyAt > w.tick,
     bomb: !!service(victim).bomb,
-    controlled: victim.parts.control.controller !== null || !!victim.parts.control.links.length,
+    c4: !!service(victim).c4,
+    infected: !!service(victim).infected,
+    erasing: !!service(victim).erasers,
+    controlled:
+      !!service(victim).sale ||
+      victim.parts.control.controller !== null ||
+      !!victim.parts.control.links.length,
   })
+  if (gun?.air) {
+    gun.range = antiAirRange(w, e, victim, gun.range)
+    if (gun.range < 0) return null
+  }
+  return gun
 }
 
+function projectedDistance(rules: ReadRules, unit: Row, at: Point) {
+  const d = rules.strategy!.products[unit.type]!
+  return distanceSquared(
+    { x: unit.x + Math.floor(d.width / 2), y: unit.y + Math.floor(d.height / 2) },
+    at,
+  )
+}
+export function canReachGround(rules: ReadRules, unit: Row, at: Point) {
+  const m = unit.combat,
+    own = unit.own
+  if (!m || !own || m.lifted || m.phasing || m.leaping) return false
+  const set = loadout(
+    rules,
+    unit.type,
+    { deployed: m.deployed, passengers: own.status?.crew ?? [] },
+    m.rank,
+    own.stage,
+    false,
+  )
+  if (!set) return false
+  const dist = projectedDistance(rules, unit, at)
+  return (set.crew ?? [set]).some((gun) =>
+    [gun.primary, gun.secondary].some((id) => {
+      if (!id) return false
+      const meta = rules.strategy!.weapons[id]!,
+        weapon = rules.weapons[id]!
+      return (
+        meta.ground &&
+        weapon.mode === 'damage' &&
+        dist >= meta.minimum ** 2 &&
+        dist <= effectiveRange(gun, weapon.range) ** 2
+      )
+    }),
+  )
+}
 // UI callers supply only their seat's projected information. Do not look up
 // the actual identity, orders or cargo of an enemy contact for a cursor.
-export function canTarget(rules: ReadRules, unit: Row, victim: Row) {
+export function canTarget(rules: ReadRules, unit: Row, victim: Row, force = false, inRange = false) {
   const own = unit.own,
     m = unit.combat,
     v = victim.combat
-  if (!own || !m || unit.id === victim.id || m.lifted || m.phasing) return false
+  if (!own || !m || unit.id === victim.id || m.lifted || m.phasing || m.leaping || v?.leaping)
+    return false
   if (
     tagged(rules, unit.type, 'airport-bound') &&
     rules.strategy!.products[unit.type]!.ammo &&
     own.status?.ammo === 0
   )
     return false
+  if (
+    v?.missile?.progress === 0 &&
+    rules.strategy?.weapons[v.missile.weapon]?.flight?.course?.initialPitch !== undefined
+  )
+    return false
+  const charge = canCharge(rules, unit, victim)
+  if (charge && !inRange) return true
   const state = { deployed: m.deployed, passengers: own.status?.crew ?? [] }
   const set = loadout(rules, unit.type, state, m.rank, own.stage, false)
   if (!set) return false
   const air = !!v?.lifted
     ? m.tractor?.target !== victim.id
     : !!v?.landing || (rules.units[victim.type]!.movement === 'air' && !v?.parked)
+  const dist = inRange
+    ? projectedDistance(rules, unit, nearest(unit, victim, rules.strategy!.products[victim.type]!))
+    : 0
+  if (charge && set.secondary) return dist <= rules.weapons[set.secondary]!.range ** 2
+  const dz =
+    inRange && air && rules.strategy!.timing
+      ? 100 * ((level(rules, victim) - level(rules, unit)) * 104 + (v?.altitude ?? 0) - (m.altitude ?? 0))
+      : 0
   const permits = (gun: Loadout) => {
     const choice = resolveGun(rules, unit.type, victim, victim, gun, {
       borrowed: !!m.controlled,
       air,
       surfaced: !rules.units[victim.type]!.tags.includes('submerged') || !!v?.surfaced,
       bomb: !!victim.combat?.bomb,
-      controlled: !!v?.controlled || !!victim.own?.controllers,
+      c4: !!victim.combat?.c4,
+      infected: !!v?.attached,
+      erasing: !!v?.erasing,
+      controlled: !!v?.construction?.reverse || !!v?.controlled || !!victim.own?.controllers,
     })
-    return !!choice && !(choice.weapon.mode === 'control' && allied(rules, unit.owner, victim.owner))
+    return (
+      !!choice &&
+      (!inRange || (dist >= choice.meta.minimum ** 2 && dist + dz * dz <= choice.range ** 2)) &&
+      !(
+        choice.weapon.mode === 'control' &&
+        (unit.owner === victim.owner || (!force && allied(rules, unit.owner, victim.owner)))
+      )
+    )
   }
   return set.crew ? set.crew.some(permits) : permits(set)
 }
 interface TargetState {
+  infected: boolean
+  erasing: boolean
   borrowed: boolean
   air: boolean
   surfaced: boolean
   bomb: boolean
+  c4: boolean
   controlled: boolean
 }
 function resolveGun(
@@ -509,7 +711,7 @@ function resolveGun(
   victim: { type: string; owner: number },
   at: Point,
   set: Loadout | null,
-  { borrowed, air, surfaced, bomb, controlled }: TargetState,
+  { borrowed, air, surfaced, bomb, c4, controlled, erasing, infected }: TargetState,
 ) {
   const def = rules.units[victim.type]!,
     target = rules.strategy!.products[victim.type]!
@@ -548,7 +750,9 @@ function resolveGun(
       continue
     const weapon = rules.weapons[id]!,
       meta = rules.strategy!.weapons[id]!
+    if (meta.electricAssault) continue
     if (meta.effect === 'tractor' && !tractorTarget(rules, victim.type)) continue
+    if (erasing && meta.effect !== 'erase') continue
     if (magnet && (meta.effect === 'tractor') === building(target)) continue
     // RA2 C4 is reserved for structures and ship hulls. YR also permits
     // the secondary against ground vehicles via its ground flag.
@@ -560,18 +764,24 @@ function resolveGun(
       meta.effect === 'drain' &&
       (!building(target) ||
         !victim.owner ||
-        !(
-          target.power > 0 ||
-          def.tags.includes('refinery') ||
-          (target.group === 'defense' && !def.tags.includes('superweapon') && def.weapons.length)
-        ))
+        !(rules.strategy!.timing
+          ? def.tags.includes('drainable')
+          : target.power > 0 ||
+            def.tags.includes('refinery') ||
+            (target.group === 'defense' && !def.tags.includes('superweapon') && def.weapons.length)))
     )
       continue
-    if (def.tags.includes('c4-proof') && id === d.demolition) continue
+    if ((c4 || def.tags.includes('c4-proof')) && id === d.demolition) continue
+    if (
+      (meta.effect === 'infest' || meta.effect === 'squid') &&
+      (def.tags.includes('parasite-immune') || infected)
+    )
+      continue
     if (meta.effect === 'squid' && target.group !== 'naval') continue
-    if (meta.effect === 'bomb' && bomb) continue
+    if (meta.effect === 'bomb' && (bomb || (rules.strategy!.timing && !def.tags.includes('bombable'))))
+      continue
     if (hut && id !== set.demolition && meta.effect !== 'bomb') continue
-    const verses = hut ? 100 : (weapon.verses[def.armor] ?? 0)
+    const verses = hut || (demolition && building(target)) ? 100 : (weapon.verses[def.armor] ?? 0)
     if (!verses) continue
     const override =
       meta.effect === 'psi-building' && building(target) && !def.tags.includes('psi-immune')
@@ -581,6 +791,9 @@ function resolveGun(
     )
       continue
     const special = meta.effect === 'airstrike' || meta.effect === 'squid' || meta.effect === 'drain'
+    // A usable primary takes precedence even when the secondary could
+    // deliver higher DPS. Dedicated interaction weapons retain their rules.
+    if (rules.strategy!.timing && result && !special && !demolition) continue
     const value =
       weapon.mode === 'control' || special ? 1e12 : (weapon.damage * verses * meta.burst) / weapon.rof
     if (value <= score) continue
@@ -591,12 +804,42 @@ function resolveGun(
   return result
 }
 
+// An uncontested Guard scan stays idle at 1% Verses. It engages at 2%,
+// even with no prior damage or orders (including a preloaded IFV).
+function automaticTarget(
+  w: GameWorld,
+  e: Actor,
+  target: Actor,
+  choice: NonNullable<ReturnType<typeof choose>>,
+) {
+  if (!w.rules.strategy?.timing || !['damage', 'virus', 'airstrike'].includes(choice.meta.effect))
+    return true
+  // An infantry scan against vehicles first checks the *primary*
+  // against medium and wood, even when a different weapon will fire.
+  // TRexInfWH fails both checks. Enabling either lets the secondary
+  // engage heavy armour. This filter does not apply to direct orders.
+  if (
+    spec(w, e).group === 'infantry' &&
+    spec(w, target).group === 'vehicle' &&
+    service(e).retaliation !== target.id
+  ) {
+    const primary = w.rules.weapons[choice.load.primary]?.verses
+    if (primary && !primary.medium && !primary.wood) return false
+  }
+  const armor = w.rules.units[target.type]!.armor
+  return (choice.weapon.verses[armor] ?? 0) > 1
+}
+
 // Ordinary guard fire ignores economic targets and empty civilian
 // buildings. A staffed firing position is an active defence.
-function defends(w: GameWorld, target: Actor) {
+function defends(w: GameWorld, target: Actor, attacker?: Actor) {
   const d = spec(w, target)
   return (
     !building(d) ||
+    (!!attacker &&
+      !!w.rules.strategy!.timing &&
+      tagged(w.rules, attacker.type, 'saboteur') &&
+      !!target.owner) ||
     (d.group === 'defense' &&
       !tagged(w.rules, target.type, 'wall') &&
       !!(w.rules.units[target.type]!.weapons.length || d.secondary)) ||
@@ -606,19 +849,26 @@ function defends(w: GameWorld, target: Actor) {
 }
 // Moving fire uses the first eligible ID, while ordinary acquisition
 // uses the best distance score. Both apply exact range and vision tests.
-export function opportunityTarget(w: GameWorld, e: Actor, area: () => Vicinity) {
-  const set = armament(w, e)
+export function opportunityTarget(
+  w: GameWorld,
+  e: Actor,
+  area: () => Vicinity,
+  set = armament(w, e),
+  scanRange?: number,
+  at = position(e),
+) {
   if (!set) return
-  const at = position(e),
-    range = maximumRange(w, set)
-  for (const enemy of area().ordered(at, Math.floor(range / CELL))) {
+  const range = scanRange ?? maximumRange(w, set)
+  for (const enemy of area().ordered(at, Math.ceil(range / CELL))) {
     if (!engages(w, e, enemy) || allied(w.rules, e.owner, enemy.owner) || !defends(w, enemy)) continue
     const dist = distanceSquared(at, nearActor(w, at, enemy))
     if (dist > range ** 2) continue
     const choice = choose(w, e, enemy, set)
     if (
       choice &&
+      automaticTarget(w, e, enemy, choice) &&
       choice.meta.effect !== 'tractor' &&
+      !(choice.meta.effect === 'drain' && service(e).flight?.disc?.arrived) &&
       dist <= choice.range ** 2 &&
       canSee(w, e.owner, enemy, e, area)
     )
@@ -628,16 +878,33 @@ export function opportunityTarget(w: GameWorld, e: Actor, area: () => Vicinity) 
 }
 
 function coilCharged(w: GameWorld, e: Actor) {
-  for (const a of w.entities()) {
-    if (
-      a.owner === e.owner &&
-      tagged(w.rules, a.type, 'charger') &&
-      service(a).disabledUntil <= w.tick &&
-      distanceSquared(center(w.rules, e), position(a)) <= (3 * CELL) ** 2
-    )
-      return true
+  const n = chargers(w.rules, w.entities(), e, w.tick)
+  // 0x44015B. Two troopers bypass a power outage. The stronger
+  // secondary requires three in that case, or one with normal supply.
+  return n >= 3 || (n >= 1 && !gridFor(w, e.owner).low)
+}
+
+// 0x4D4FCB checks the eight neighbouring cells, independent of the
+// weapon's range. An explicit charge order can walk toward a tower.
+function adjacentCoil(w: GameWorld, e: Actor, area: () => Vicinity) {
+  const p = position(e)
+  let best: Actor | undefined,
+    score = 8
+  for (const building of area().near(p, 1)) {
+    if (building.owner !== e.owner || !canCharge(w.rules, e, building)) continue
+    const b = service(building)
+    if (b.sale || (b.buildUntil ?? 0) > w.tick) continue
+    const q = nearActor(w, p, building),
+      dx = q.x - p.x,
+      dy = q.y - p.y
+    if (Math.max(Math.abs(dx), Math.abs(dy)) !== 1) continue
+    const dir = [7, 0, 1, 6, 8, 2, 5, 4, 3][(dy + 1) * 3 + dx + 1]!
+    if (dir < score) {
+      best = building
+      score = dir
+    }
   }
-  return false
+  return best
 }
 
 export function rescueGrapple(w: GameWorld, e: Actor, target: Actor) {
@@ -649,13 +916,81 @@ export function rescueGrapple(w: GameWorld, e: Actor, target: Actor) {
   )
 }
 // Only a deliberate, explicit order may keep a friendly unit as a target.
+// OpenTopped infantry keep scanning while their transport moves. At first
+// contact they use their own unmodified scan range, then the extra range
+// applies to a target already acquired. The vehicle has a separate trigger.
+export function mountedGuns(w: GameWorld, e: Actor, area: () => Vicinity) {
+  const s = service(e),
+    order = e.parts.order
+  if (
+    !w.rules.strategy?.timing ||
+    !s.passengers.length ||
+    !tagged(w.rules, e.type, 'open') ||
+    building(spec(w, e))
+  )
+    return
+  const crew = armament(w, e)?.crew
+  if (!crew) return
+  const commanded = order.kind === 'attack' ? w.get(order.target) : undefined
+  const at = movingCenter(w, e)
+  return crew.map((load) => {
+    if (load.seat < 0)
+      return { load, target: commanded, choice: commanded && chooseGun(w, e, commanded, load) }
+    const rider = s.passengers[load.seat]!
+    const state = (rider.gun ??= { readyAt: 0, fireAt: null, burst: 0, heat: 0, lastTarget: 0 })
+    const distance = (v: Actor) => distanceSquared(at, nearActor(w, at, v))
+    const scan = maximumRange(w, load) - load.bonus
+    const valid = (v: Actor, manual = false) => {
+      const gun = chooseGun(w, e, v, load)
+      if (
+        !manual &&
+        (state.captive || gun?.meta.centered || w.rules.units[rider.type]!.tags.includes('manual-fire'))
+      )
+        return
+      if (
+        !gun ||
+        !attackAllowed(w, e, v) ||
+        distance(v) > gun.range ** 2 ||
+        distance(v) < gun.meta.minimum ** 2
+      )
+        return
+      if (
+        !manual &&
+        (!automaticTarget(w, e, v, gun) || (state.lastTarget !== v.id && distance(v) > scan ** 2))
+      )
+        return
+      return gun
+    }
+    let target = commanded
+    let choice = target && valid(target, !s.automatic)
+    if (!choice && !s.sleeping) {
+      target = state.lastTarget ? w.get(state.lastTarget) : undefined
+      choice =
+        target && engages(w, e, target) && canSee(w, e.owner, target, e, area) ? valid(target) : undefined
+      if (!choice && w.tick >= (state.scanAt ?? 0)) {
+        state.scanAt = w.tick + 5
+        target = opportunityTarget(w, e, area, load, scan, at)
+        choice = target && valid(target)
+      }
+    }
+    if (!choice) {
+      state.fireAt = null
+      state.burst = state.lastTarget = 0
+    }
+    return { load, target, choice, distance: target ? distance(target) : undefined }
+  })
+}
+
 // Autonomous scans and opportunity fire still exclude every ally.
 export function attackAllowed(w: GameWorld, e: Actor, target: Actor) {
   const order = e.parts.order
   return (
     target.id !== e.id &&
+    !target.parts.service?.leap &&
+    target.parts.service?.mineRestUntil === undefined &&
     (!allied(w.rules, e.owner, target.owner) ||
       service(e).chaosUntil > w.tick ||
+      canCharge(w.rules, e, target) ||
       rescueGrapple(w, e, target) ||
       (order.kind === 'attack' && order.target === target.id && order.force === true))
   )
@@ -664,9 +999,11 @@ export function operational(w: GameWorld, e: Actor, currentGrid: (owner: number)
   const s = service(e),
     d = spec(w, e)
   if (
+    (d.needsEngineer && !s.commissioned) ||
     (s.sortie && (!s.sortie.caller || s.sortie.returning)) ||
     (s.factory && tagged(w.rules, e.type, 'worker')) ||
     s.frozenUntil > w.tick ||
+    s.leap ||
     s.lift ||
     (s.buildUntil ?? 0) > w.tick ||
     (s.takeoff?.end ?? 0) > w.tick
@@ -680,7 +1017,34 @@ export function operational(w: GameWorld, e: Actor, currentGrid: (owner: number)
   if (!robot && !d.powered) return true
   const grid = currentGrid(e.owner)
   if (robot && (!grid.providers.has('robot-control') || grid.low)) return false
-  return !grid.low || (tagged(w.rules, e.type, 'tesla') && coilCharged(w, e))
+  return (
+    !grid.low ||
+    (tagged(w.rules, e.type, 'overpowerable') && chargers(w.rules, w.entities(), e, w.tick) >= 2)
+  )
+}
+
+// Area Guard has already issued a move to a firing cell. When
+// a different unit kills or infests the prey first, finish that
+// route, still checking obstructions and reserving each step.
+export function finishApproach(w: GameWorld, e: Actor) {
+  const s = service(e)
+  const last = s.route.at(-1)
+  if (
+    !w.rules.strategy?.timing ||
+    !s.automatic ||
+    !s.guard ||
+    s.plan ||
+    last === undefined ||
+    s.blocked >= 4 ||
+    !spec(w, e).driveSteps
+  )
+    return false
+  const { width, height } = w.rules.map
+  e.parts.order = { kind: 'move', destination: routePoint(width, height, last) }
+  s.goal = last + ':0'
+  s.automatic = false
+  e.parts.weapon.fireAt = null
+  return true
 }
 
 export function acquire(w: GameWorld, grids: Map<number, Network>) {
@@ -688,6 +1052,7 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
   const contestants: Actor[] = []
   const owners = new Set<number>()
   for (const e of w.entities()) {
+    if (e.parts.service?.estimatedHp !== undefined) refreshEstimate(e, w.tick)
     if (e.owner) owners.add(e.owner)
     if (e.owner || defends(w, e)) contestants.push(e)
   }
@@ -713,24 +1078,30 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       e.parts.weapon.fireAt = null
       continue
     }
-    if (s.yielding || s.parked || order.kind === 'bombard') continue
+    if (s.deployment && w.tick < s.deployment.ready) continue
+    if (s.walk?.shift || s.yielding || s.sleeping || (s.parked && !d.jumpjet) || order.kind === 'bombard')
+      continue
     if (order.kind === 'attack') {
       const target = w.get(order.target)
       if (
         target &&
-        (!s.automatic || ((s.guard || defends(w, target)) && engages(w, e, target))) &&
+        (!s.automatic ||
+          canCharge(w.rules, e, target) ||
+          ((s.guard || defends(w, target, e)) && engages(w, e, target))) &&
         attackAllowed(w, e, target) &&
         weaponChoice(w, e, target) &&
         canSee(w, e.owner, target, e, area, order.force) &&
         s.blocked < 4
       )
         continue
+      if ((!target || service(target).infected) && finishApproach(w, e)) continue
       stop(e)
       s.blocked = 0
     }
     if (s.wing || s.sortie) continue
     if (advance && e.parts.order.kind === 'idle') navigate(e, advance.target)
     if (
+      // A manual launcher still needs an explicit order after taking damage.
       unit.tags.includes('manual-fire') ||
       (!unit.weapons.length && !d.secondary && !s.passengers.length)
     ) {
@@ -746,30 +1117,93 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       s.mission.kind !== 'service'
     )
       continue
-    if (s.scanAfter > w.tick) continue
-    s.scanAfter = w.tick + 5
+    // 0x51cd5a and 0x738b96 choose the idle mission when a unit
+    // leaves a player order. An explicit map Guard is preserved.
+    if (
+      s.guard === undefined &&
+      !s.plan &&
+      !advance &&
+      e.owner &&
+      e.parts.order.kind === 'idle' &&
+      w.rules.strategy!.timing &&
+      unit.tags.includes('default-area-guard')
+    )
+      s.guard = true
+    // A Guard next to an eligible coil checks immediately, before the
+    // first general scan. A hostile already in reach takes precedence.
+    const coil =
+      unit.tags.includes('charger') && !advance && !s.plan && s.chaosUntil <= w.tick
+        ? adjacentCoil(w, e, area)
+        : undefined
+    if (s.scanAfter > w.tick && !coil) continue
+    const areaGuard = s.guard && w.rules.strategy?.timing?.areaGuardRate
+    const post = s.passengers.length && infantryPost(w.rules, e.type)
+    const guardRate =
+      areaGuard ||
+      ((s.bunker || post) && w.rules.strategy?.timing?.guardRate) ||
+      (d.turretRate && unit.tags.includes('antiair') && w.rules.strategy?.timing?.guardRate)
+    s.scanAfter = w.tick + (guardRate ? guardRate + w.random.below('weapon:air-watch', 3) : 5)
+    // BuildingClass keeps scanning while Guard waits for its own
+    // mission timer. A scan on the guard tick is consumed next time.
+    const watch =
+      guardRate && !s.bunker && !areaGuard && building(d) && w.rules.strategy?.timing?.guardAARate
+    if (watch) {
+      let pulse = s.guardAt ?? w.tick
+      if (pulse < w.tick - 2 * guardRate) pulse = w.tick
+      while (pulse <= w.tick) pulse += watch + w.random.below('guard:mission', 3)
+      s.guardAt = pulse
+    }
     if (
       e.owner &&
       !opponents.has(e.owner) &&
+      !unit.tags.includes('charger') &&
       !s.retaliation &&
       !w.rules.map.match!.playersAttackNeutral &&
       s.chaosUntil <= w.tick
     ) {
-      delete s.guard
+      if (s.guard && (!areaGuard || s.plan)) delete s.guard
       continue
     }
-    const set = armament(w, e)
+    let set = armament(w, e)
+    if (set?.crew && w.rules.strategy?.timing && !building(d)) {
+      // Occupants do their own scanning. Loading does not give the
+      // chassis a new anti-air domain or a passenger's weapon range.
+      const chassis = set.crew.find((load) => load.seat < 0)
+      set = chassis ?? null
+    }
     if (!set) {
       delete s.guard
       continue
     }
     const p = center(w.rules, e)
     const behavior = stance(w, e)
+    const driver = s.bunker ? s.passengers[0]?.type : undefined
+    const tank = driver ? w.rules.strategy!.products[driver] : undefined
+    const tankOrigin = s.bunker ? bunkerOrigin(w, e) : undefined
+    // BunkerWeaponRangeBonus affects CanFire, but does not add
+    // cells to a driver's scan. The AA gun can set the larger ring.
+    const tankScan = tank ? tank.guardRange || Math.floor((maximumRange(w, set) - set.bonus) / CELL) : 0
     const hunt = behavior === 'hunt' && !!unit.speed
-    const pursue = behavior === 'pursue' || behavior === 'sight'
+    // CanApproachTarget limits autonomous pursuit. Explicit attacks
+    // and player Area Guard are exceptions (0x4d579e).
+    const hold = unit.tags.includes('hold-position') && !hunt && !(e.owner && (s.guard || advance))
+    const pursue = !hold && (behavior === 'pursue' || behavior === 'sight')
     const patrol =
       s.guard || !e.owner || pursue || s.retaliation || w.rules.map.match!.playersAttackNeutral
-    const radius = (unit.sight + (s.guard ? 2 : 0)) * CELL
+    const radius = areaGuard ? patrolRadius(w, e, set) : (unit.sight + (s.guard ? 2 : 0)) * CELL
+    // An ordinary Guard order cannot extend its weapon range. A
+    // shorter GuardRange restricts scanning, including the outer ring.
+    const scanLimit = areaGuard
+      ? radius
+      : !patrol && !hunt && !advance && d.guardRange
+        ? d.guardRange * CELL
+        : undefined
+    const anticipate = tank?.guardRange
+      ? Math.min(
+          tank.guardRange * CELL,
+          maximumRange(w, set) + (set.bonus ? 0 : w.rules.strategy!.bunkerRange * CELL),
+        )
+      : 0
     const reach = hunt
       ? Infinity
       : patrol
@@ -778,13 +1212,15 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
             (unit.sight + 15) * CELL,
             Math.max(
               maximumRange(w, set),
+              anticipate,
               (advance || (unit.speed && recognizesUniform(w.rules, e))) && !s.deployed
                 ? unit.sight * CELL
                 : 0,
             ),
           )
     let best: Actor | null = null,
-      score = Infinity
+      score = Infinity,
+      reservation = ''
     for (const target of hunt ? contestants : area().near(p, Math.floor(reach / CELL))) {
       if (
         e.id === target.id ||
@@ -792,20 +1228,27 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
         !engages(w, e, target)
       )
         continue
-      const dist = distanceSquared(p, nearActor(w, p, target))
+      const weight = targetWeight(w, target, d.vhpScan)
+      if (!weight) continue
+      const targetAt = nearActor(w, p, target)
+      if (tankOrigin && Math.max(Math.abs(targetAt.x - p.x), Math.abs(targetAt.y - p.y)) > tankScan)
+        continue
+      const dist = targetDistanceSquared(w, tankOrigin ?? p, target, targetAt)
       if (
-        dist > score ||
+        dist > score * weight ||
         dist > reach ** 2 ||
+        (scanLimit !== undefined &&
+          (building(d) && airborne(w, target) ? dist > scanLimit ** 2 : dist >= scanLimit ** 2)) ||
         (s.guard && dist > radius ** 2) ||
         ((!target.owner || !e.owner) && !hunt && dist > radius ** 2 && s.retaliation !== target.id)
       )
         continue
-      const defended = defends(w, target)
+      const defended = defends(w, target, e)
       if (!defended && !(s.guard && target.owner)) continue
-      const priority = dist + (defended ? 0 : 1e14)
+      const priority = dist / weight + (defended ? 0 : 1e14)
       if (priority > score || (priority === score && best && target.id >= best.id)) continue
       const choice = choose(w, e, target, set)
-      if (!choice || dist < choice.meta.minimum ** 2) continue
+      if (!choice || !automaticTarget(w, e, target, choice) || dist < choice.meta.minimum ** 2) continue
       const max =
         unit.speed && !s.deployed && (s.guard || hunt || pursue || !e.owner || !target.owner)
           ? hunt
@@ -814,14 +1257,25 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
           : (advance && !s.deployed) || pursuesSpy(w.rules, e, target)
             ? Math.max(choice.range, unit.sight * CELL)
             : choice.range
-      if (dist > max * max) continue
+      if (dist > Math.max(max, anticipate) ** 2 || (hold && dist > choice.range ** 2)) continue
       if (!canSee(w, e.owner, target, e, area)) continue
       score = priority
       best = target
+      reservation = choice.id
     }
-    if (!best) delete s.guard
+    if (!best && coil) best = coil
+    if (!best && s.guard && (!areaGuard || s.plan)) delete s.guard
     if (best) {
+      if (reservation && !d.distributedFire) reserveHit(w, e, best, reservation)
+      const pulse = s.guardAt
       haltForAttack(e)
+      if (pulse !== undefined) {
+        if (watch) s.guardAt = pulse
+        if (building(d) && !s.bunker && !d.turretRate)
+          e.parts.weapon.readyAt = Math.max(e.parts.weapon.readyAt, w.tick + 1)
+        if (d.hoverAttack && s.parked && !s.deployed) s.ascendAt = Math.max(w.tick, pulse) + 1
+      }
+      if (unit.tags.includes('prism') && w.rules.strategy?.timing) s.guardAt = w.tick
       e.parts.order = { kind: 'attack', target: best.id }
       s.automatic = true
     }

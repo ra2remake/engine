@@ -1,4 +1,4 @@
-import type { ReadRules, ReadActor } from './model.js'
+import type { GameWorld, Actor, ReadRules, ReadActor } from './model.js'
 
 // Disguises belong to simulation state. A viewer that cannot identify a
 // contact gets only the visible disguise, never a recoverable original id
@@ -40,7 +40,11 @@ export function pursuesSpy(rules: ReadRules, observer: ReadActor, target: ReadAc
 // uniform a normal spy can be seen and targeted like any other soldier.
 export function concealed(rules: ReadRules, e: ReadActor, tick: number) {
   const tags = rules.units[e.type]!.tags
-  if (tags.includes('dive')) return submerged(e, tick)
+  if (
+    tags.includes('dive') ||
+    (rules.strategy?.timing && (e.parts.service?.cloak || tags.includes('stealth')))
+  )
+    return submerged(e, tick)
   return (
     !!(
       e.parts.service?.cloak ||
@@ -49,7 +53,44 @@ export function concealed(rules: ReadRules, e: ReadActor, tick: number) {
     ) && e.parts.weapon.readyAt <= tick
   )
 }
+// Values correspond to TechnoClass +0x220. State 3 counts all stages
+// down to zero, state 1 becomes hidden at the midpoint of the fade.
+export function cloakState(e: ReadActor, tick: number) {
+  const s = e.parts.service
+  if (s?.surfacedUntil === undefined || tick >= s.surfacedUntil) return 2
+  if (tick < (s.revealedAt ?? 0)) return 3
+  if (tick < (s.recloakAt ?? 0)) return 0
+  return 1
+}
+export function initialCloak(tick: number, stages: number, speed: number) {
+  return { surfacedUntil: tick + Math.ceil(stages / 2) * speed }
+}
+
+export function uncloak(w: GameWorld, e: Actor, forWeapon = false, fireAt = w.tick) {
+  const s = e.parts.service,
+    cfg = w.rules.strategy
+  if (!s || !cfg?.timing || (!s.cloak && !w.rules.units[e.type]!.tags.includes('stealth'))) return true
+  const stages = cfg.cloakingStages ?? 9,
+    speed = cfg.products[e.type]!.cloakingSpeed ?? 1
+  const fade = (stages - 1) * speed
+  const phase = cloakState(e, w.tick)
+  if (phase === 1 || phase === 2) {
+    if (forWeapon && w.tick + fade < fireAt) return false
+    // 0x7036EB uses the unit-specific delay for every stage. Another
+    // hit in state 3 or 0 does not restart the exposure timer.
+    s.revealedAt = w.tick + fade
+    s.recloakAt = s.revealedAt + Math.max(1, cfg.cloakDelay ?? 17)
+    s.surfacedUntil = s.recloakAt + Math.ceil(stages / 2) * speed
+  } else if (forWeapon && s.recloakAt !== undefined && s.recloakAt <= w.tick + 1) {
+    // A boat tracking a target with a revealing weapon remains exposed
+    // between salvos, even after CloakDelay has elapsed.
+    s.recloakAt = w.tick + 2
+    s.surfacedUntil = s.recloakAt + Math.ceil(stages / 2) * speed
+  }
+  return w.tick >= (s.revealedAt ?? 0)
+}
 export function submerged(e: ReadActor, tick: number) {
-  const hit = e.parts.service?.lastHit
-  return tick >= (e.parts.service?.surfacedUntil ?? 0) && (!hit || tick >= hit + 60)
+  const s = e.parts.service
+  if (s?.surfacedUntil !== undefined) return s.revealedAt === undefined || tick >= s.surfacedUntil
+  return !s?.lastHit || tick >= s.lastHit + 60
 }

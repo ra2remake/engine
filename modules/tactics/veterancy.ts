@@ -1,15 +1,35 @@
 import type { ReadActor, ReadRules } from './model.js'
 
-// Occupants and deployed vehicles keep experience in the same cost units.
-// Elite abilities add to the previous rank. Repeated names do not stack.
-export function experienceLevel(rules: ReadRules, type: string, xp: number) {
-  const price = rules.units[type]!.cost
+// Keep a single integer ledger for ranks, occupants, pilots and saves.
+// Nine 300-credit kills meet a 2700-credit threshold exactly.
+export interface Experience {
+  xp: number
+}
+export function progress(x: Readonly<Experience>, cost: number) {
+  return x.xp / cost
+}
+export function assignedExperience(percent: number, cost: number): Experience {
+  return { xp: Math.floor((Math.min(200, percent) * cost) / 100) }
+}
+export function earnExperience(rules: ReadRules, type: string, x: Experience, price: number) {
   const cfg = rules.strategy!
-  if (!price || !cfg.products[type]!.trainable) return 0
-  return Math.min(2, Math.floor(xp / (price * cfg.veteranRatio)))
+  const threshold = rules.units[type]!.cost * cfg.veteranRatio
+  if (!cfg.products[type]!.trainable || !threshold || !price) return
+  x.xp = Math.min(threshold * 2, x.xp + price)
+}
+export function copyExperience(dest: Experience, source: Readonly<Experience>) {
+  dest.xp = source.xp
+}
+
+export function experienceLevel(rules: ReadRules, type: string, x: Readonly<Experience>) {
+  // Trainable controls earning XP (kills, crates and production).
+  // Missions can still assign an explicit rank to a non-trainable unit.
+  const price = Math.max(1, rules.units[type]!.cost)
+  const cfg = rules.strategy!
+  return Math.min(2, Math.floor(progress(x, price * cfg.veteranRatio)))
 }
 export function rank(rules: ReadRules, e: ReadActor) {
-  return experienceLevel(rules, e.type, e.parts.service!.xp)
+  return experienceLevel(rules, e.type, e.parts.service!)
 }
 export function skilled(rules: ReadRules, type: string, level: number, ability: string) {
   if (!level) return false

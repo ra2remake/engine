@@ -1,4 +1,22 @@
+import { movingCenter } from './travel.js'
+import { collectSupplies } from './environment.js'
+import { bendHull, bendTrack, nextBend } from './drive.js'
 import { detach } from './combat.js'
+import {
+  advanceDeployment,
+  changeDeployment,
+  hover,
+  flightStride,
+  hoverStride,
+  settleFlight,
+  steerJet,
+  steerDisc,
+} from './flight.js'
+import { flyFighter } from './fighter.js'
+import { advanceFlyby, redirectStrike } from './flyby.js'
+import { advanceWing } from './wing-flight.js'
+import { prone, crawlSpeed } from './infantry.js'
+import { infantryOffset, standingPoint, walkStep } from './walking.js'
 import { routeKey, routePoint } from './layers.js'
 import { pursuesSpy } from './disguise.js'
 import { onRamp } from './factory.js'
@@ -10,6 +28,7 @@ import type { System } from '../../packages/simulation/world.js'
 import type { Actor, GameWorld, Point, Tactics } from './model.js'
 import {
   CELL,
+  DIAGONAL,
   facing,
   position,
   same,
@@ -25,6 +44,7 @@ import {
   center,
   level,
   nearActor,
+  building,
   pointKey,
   ring,
   service,
@@ -33,7 +53,15 @@ import {
 } from './base.js'
 import type { Obstacles } from './path.js'
 import { connectedTo, canApproach, findPath, partition, stepCost, reachable } from './path.js'
-import { rescueGrapple, attackAllowed, canSee, bombardWeapon, weaponChoice } from './targeting.js'
+import { canCharge } from './interaction.js'
+import {
+  rescueGrapple,
+  attackAllowed,
+  canSee,
+  bombardWeapon,
+  weaponChoice,
+  targetDistanceSquared,
+} from './targeting.js'
 import { navigate } from './harvest.js'
 import { owned, point, packYard } from './production.js'
 
@@ -132,7 +160,7 @@ function order(w: GameWorld, c: Command) {
     (c.type === 'order:attack' || c.type === 'order:bombard') &&
     tagged(w.rules, e.type, 'airport-bound') &&
     spec(w, e).ammo &&
-    !s.ammo
+    (!s.ammo || (s.ammo === 1 && s.flight?.fighter?.release !== undefined))
   )
     return 'NO_AMMO'
   if (c.type === 'order:bombard') {
@@ -163,13 +191,15 @@ function order(w: GameWorld, c: Command) {
     if (
       !target ||
       target.id === e.id ||
-      (!force && allied(w.rules, target.owner, e.owner) && !rescueGrapple(w, e, target)) ||
+      (!force &&
+        allied(w.rules, target.owner, e.owner) &&
+        !canCharge(w.rules, e, target) &&
+        !rescueGrapple(w, e, target)) ||
       !canSee(w, e.owner, target, undefined, undefined, force)
     )
       return 'INVALID_TARGET'
     const choice = weaponChoice(w, e, target)
-    if (!choice || (allied(w.rules, target.owner, e.owner) && choice.weapon.mode === 'control'))
-      return 'NO_WEAPON'
+    if (!choice || (target.owner === e.owner && choice.weapon.mode === 'control')) return 'NO_WEAPON'
     const previous = e.parts.order
     if (previous.kind === 'attack' && previous.target === target.id) {
       if (!s.automatic && !s.mission && !!previous.force === force) return null
@@ -178,6 +208,7 @@ function order(w: GameWorld, c: Command) {
     s.automatic = false
     s.blocked = 0
     e.parts.order = { kind: 'attack', target: target.id, ...(force ? { force: true } : {}) }
+    if (s.designation && choice.meta.effect === 'airstrike') redirectStrike(w, e, target)
   } else if (c.type === 'order:follow') {
     const id = c.payload.target
     const target = typeof id === 'number' ? w.get(id) : undefined
@@ -185,6 +216,7 @@ function order(w: GameWorld, c: Command) {
       return 'INVALID_TARGET'
     if (s.mission?.kind === 'escort' && s.mission.target === target.id) return null
     stop(e)
+    if (s.deployed && w.rules.strategy!.timing) changeDeployment(s, spec(w, e), w.tick, true)
     s.deployed = false
     s.blocked = 0
     s.mission = { kind: 'escort', target: target.id }
@@ -203,16 +235,18 @@ function order(w: GameWorld, c: Command) {
   } else {
     const at = def.speed && destination(w, e, c)
     if (!at) return 'INVALID_DESTINATION'
+    const advance = c.type === 'order:advance' && !spec(w, e).preventAttackMove
     if (
-      c.type === 'order:advance'
+      advance
         ? s.mission?.kind === 'advance' && same(s.mission.target, at)
         : !s.mission && e.parts.order.kind === 'move' && same(e.parts.order.destination, at)
     )
       return null
+    if (s.deployed && w.rules.strategy!.timing) changeDeployment(s, spec(w, e), w.tick, true)
     s.deployed = false
     s.blocked = 0
     delete s.oreTarget
-    s.mission = c.type === 'order:advance' ? { kind: 'advance', target: at } : null
+    s.mission = advance ? { kind: 'advance', target: at } : null
     navigate(e, at)
   }
   return null
@@ -225,7 +259,11 @@ function goal(w: GameWorld, e: Actor) {
       stop(e)
       return
     }
-    return { at: o.destination, range: choice.range }
+    return {
+      at: o.destination,
+      range: choice.meta.vertical ? 0 : choice.range,
+      drop: choice.meta.vertical ? choice.range : 0,
+    }
   }
   if (o.kind === 'move') return { at: o.destination, range: 0 }
   if (o.kind !== 'attack') return
@@ -237,7 +275,35 @@ function goal(w: GameWorld, e: Actor) {
   }
   const from = center(w.rules, e),
     at = nearActor(w, from, target)
-  if (distanceSquared(from, at) <= choice.range ** 2) return
+  if (choice.meta.effect === 'drain' && w.rules.strategy!.timing && spec(w, e).jumpjet)
+    return { at, range: 0, drain: target }
+  if (
+    choice.meta.vertical &&
+    (service(e).flight || !service(e).automatic || distanceSquared(from, at) > choice.range ** 2)
+  )
+    return { at, range: 0, drop: choice.range }
+  // A strafing plane continues toward the target while dropping its load.
+  if (service(e).wing && service(e).burst && choice.meta.strafeSalvos)
+    return { at, range: Math.max(CELL, choice.meta.minimum) }
+  const walk = service(e).walk
+  const distance = targetDistanceSquared(w, from, target, at)
+  let range = choice.range
+  if (
+    walk &&
+    walk.slot &&
+    !choice.meta.cellRangefinding &&
+    !service(e).halt &&
+    !building(spec(w, target))
+  ) {
+    if (!e.parts.motor.next && distanceSquared(standingPoint(from, walk), at) <= range ** 2) return
+    if (distance <= range ** 2) {
+      // A trooper on the far side of the final cell must finish one
+      // more step. In melee the adjacent cell can be the last free one.
+      if (distance === CELL ** 2 && !e.parts.motor.next) return { at, range, shift: true }
+      range = Math.max(CELL, Math.floor(Math.sqrt(distance)) - 1)
+    }
+  }
+  if (distance <= range ** 2) return
   if (
     service(e).automatic &&
     e.owner &&
@@ -249,7 +315,105 @@ function goal(w: GameWorld, e: Actor) {
     stop(e)
     return
   }
-  return { at, range: choice.range }
+  return { at, range }
+}
+
+// A queue outside a refinery can stretch past the nearest passing place.
+// Remove one truck from the obstacle mask, then park it only if doing so
+// really clears the route (including the sides of diagonal steps).
+function passMiner(w: GameWorld, e: Actor, to: Point, cells: Occupation, occupied: Obstacles) {
+  const from = position(e),
+    map = surface(w),
+    movement = w.rules.units[e.type]!.movement
+  if (from.under) return false
+  const distance = (p: Point) => Math.max(Math.abs(p.x - from.x), Math.abs(p.y - from.y))
+  const candidates: Actor[] = []
+  for (const list of cells.small.values()) {
+    const other = list[0]!
+    if (
+      other === e ||
+      other.owner !== e.owner ||
+      position(other).under ||
+      distance(position(other)) > 12 ||
+      other.parts.motor.next ||
+      spec(w, other).group !== 'vehicle'
+    )
+      continue
+    const s = service(other),
+      m = s.mission
+    if (
+      m?.kind !== 'gather' ||
+      (m.phase &&
+        m.phase !== 'docking' &&
+        !(m.phase === 'loading' && other.parts.order.kind === 'move')) ||
+      s.yielding ||
+      s.sleeping ||
+      s.frozenUntil > w.tick ||
+      s.disabledUntil > w.tick
+    )
+      continue
+    // An empty miner leaving the platform has right of way. Moving
+    // peers retain a stable order regardless of their current heading.
+    if (
+      other.parts.order.kind === 'move' &&
+      !cells.aprons.has(pointKey(w, from)) &&
+      (cells.aprons.has(pointKey(w, position(other))) || other.id < e.id)
+    )
+      continue
+    candidates.push(other)
+  }
+  if (!candidates.length) return false
+  candidates.sort((a, b) => distance(position(a)) - distance(position(b)) || a.id - b.id)
+  const mask = new Set(occupied)
+  for (const other of candidates.slice(0, 6)) {
+    const at = position(other),
+      key = pointKey(w, at)
+    mask.delete(key)
+    const path = findPath(map, from, to, movement, mask)
+    mask.add(key)
+    if (!path?.length) continue
+    const corridor = new Set<number>()
+    let prev = from
+    for (const step of path) {
+      corridor.add(pointKey(w, step))
+      if (step.x !== prev.x && step.y !== prev.y) {
+        corridor.add(pointKey(w, { x: step.x, y: prev.y }))
+        corridor.add(pointKey(w, { x: prev.x, y: step.y }))
+      }
+      prev = step
+    }
+    // A bounded flood finds a reachable turnout even several cells
+    // down a narrow lane. Never send a truck through its waiting peer.
+    const drive = w.rules.units[other.type]!.movement,
+      blocked = cells.obstacles(other)
+    const seen = new Set([key]),
+      fringe = [{ p: at, steps: 0 }]
+    for (const { p, steps } of fringe) {
+      if (steps >= 12) break
+      for (const side of ring(p)) {
+        if (side.x !== p.x && side.y !== p.y) continue
+        const k = pointKey(w, side)
+        if (
+          seen.has(k) ||
+          blocked.has(k) ||
+          !terrainSpeed(map, drive, side) ||
+          Math.abs(level(map, p) - level(map, side)) > 1
+        )
+          continue
+        seen.add(k)
+        if (!corridor.has(k) && !cells.aprons.has(k) && cells.claim(other, k)) {
+          const s = service(other)
+          navigate(other, side)
+          s.yielding = true
+          if (s.mission?.kind === 'gather') delete s.mission.phase
+          s.workAt = Math.max(s.workAt, w.tick + 120)
+          return true
+        }
+        fringe.push({ p: side, steps: steps + 1 })
+      }
+    }
+  }
+  return false
 }
 
 function route(
@@ -296,10 +460,15 @@ function route(
         ? k + width * height
         : k
     }
+    const clearSide = (a: Point) => {
+      const k = corner(a)
+      return !occupied.has(k) || !!occupied.permitCorner?.(k)
+    }
     if (
       !occupied.has(next) &&
       (!(x - p.x && y - p.y) ||
-        (!occupied.has(corner({ x, y: p.y })) && !occupied.has(corner({ x: p.x, y }))))
+        (movement === 'air' && !!w.rules.strategy?.timing) ||
+        (clearSide({ x, y: p.y }) && clearSide({ x: p.x, y })))
     )
       return target
     s.route = []
@@ -328,7 +497,18 @@ function route(
       : null
   const search = (target: Point, reach: number) => {
     if (cut && !canApproach(cut, p, target, reach)) return null
-    return findPath(surface(w), p, target, movement, occupied, reach)
+    const dx = Math.abs(target.x - p.x),
+      dy = Math.abs(target.y - p.y)
+    // A vehicle returning in the opposite direction can start the
+    // diagonal first to avoid a stationary half-turn.
+    const heading = facing(p, target)
+    const reverse = Math.abs(((heading * 32 - (s.hull ?? s.facing * 32) + 384) % 256) - 128) > 96
+    const axisFirst =
+      !!w.rules.strategy?.timing &&
+      spec(w, e).driveSteps === 163 &&
+      (reach ? e.parts.order.kind === 'attack' && (!reverse || !!s.guard) : !reverse) &&
+      Math.min(dx, dy) * 2 <= Math.max(dx, dy)
+    return findPath(surface(w), p, target, movement, occupied, reach, axisFirst)
   }
   let path = !radius && !connected(p, to) ? null : search(to, radius)
   if (!path && busy && connected(p, to) && s.mission?.kind === 'advance') {
@@ -339,14 +519,27 @@ function route(
       }
   }
   if (!path?.length) {
+    if (
+      !path &&
+      s.blocked >= 1 &&
+      w.rules.strategy?.timing &&
+      !s.yielding &&
+      s.mission?.kind === 'gather' &&
+      spec(w, e).group === 'vehicle' &&
+      passMiner(w, e, to, occupation, occupied)
+    ) {
+      s.retryAt = w.tick + 12
+      s.blocked = 0
+      return null
+    }
     s.blocked++
     s.retryAt = w.tick + Math.min(45, 4 + s.blocked * 4) + (e.id % 3)
     if (
       (path || s.blocked >= 4) &&
       e.parts.order.kind === 'move' &&
-      (!s.mission || s.mission.kind === 'advance')
+      (!s.mission || s.mission.kind === 'advance' || s.yielding)
     ) {
-      s.mission = null
+      if (!s.yielding) s.mission = null
       stop(e)
     }
     return null
@@ -373,10 +566,47 @@ export const navigation: System<Tactics> = {
     for (const e of w.entities()) {
       const s = service(e),
         patrol = s.patrol
+      if (s.leap) continue
+      const movement = w.rules.units[e.type]!.movement
+      if (
+        w.rules.strategy?.timing &&
+        (movement === 'float' || movement === 'hover') &&
+        (e.parts.motor.next || s.halt || s.driveCarry || e.parts.order.kind !== 'idle')
+      ) {
+        const previous = movingCenter(w, e)
+        s.waterOrigin = { x: Math.round(previous.x * 256), y: Math.round(previous.y * 256) }
+      } else if (s.waterOrigin) delete s.waterOrigin
+      if (movement === 'hover' && !s.lift?.course) hover(w, e)
+      if (s.sortie?.course) {
+        advanceFlyby(w, e, (occupation ??= new Occupation(w)))
+        continue
+      }
+      if (s.wing?.course) {
+        advanceWing(w, e, (occupation ??= new Occupation(w)))
+        continue
+      }
+      if (
+        w.rules.strategy!.timing?.flightLevel &&
+        spec(w, e).fixedWing &&
+        spec(w, e).flightTurnRate &&
+        tagged(w.rules, e.type, 'airport-bound') &&
+        (s.flight?.fighter ||
+          s.mission?.kind === 'rearm' ||
+          e.parts.order.kind === 'attack' ||
+          e.parts.order.kind === 'bombard')
+      ) {
+        if (!s.parked || e.parts.order.kind !== 'idle')
+          flyFighter(w, e, (occupation ??= new Occupation(w)))
+        continue
+      }
+      if (s.flight && (e.parts.order.kind === 'idle' || s.deployed || (s.parked && !spec(w, e).jumpjet)))
+        settleFlight(s, spec(w, e), tagged(w.rules, e.type, 'deploy-to-land'))
+      if (s.deployment && advanceDeployment(s, w.tick, spec(w, e).deployment)) continue
       // Keep stopped-between-cells and scripted patrols on the full path.
       if (
         e.parts.order.kind === 'idle' &&
         !patrol &&
+        !s.walk?.shift &&
         !s.halt &&
         !e.parts.motor.next &&
         !e.parts.motor.credit
@@ -406,7 +636,7 @@ export const navigation: System<Tactics> = {
       }
       if (
         !unit.speed ||
-        (!e.owner && !patrol && e.parts.order.kind !== 'attack') ||
+        (!e.owner && !patrol && e.parts.order.kind !== 'attack' && !(s.fear && spec(w, e).fraidyCat)) ||
         s.deployed ||
         s.mission?.kind === 'service' ||
         s.lift ||
@@ -415,9 +645,94 @@ export const navigation: System<Tactics> = {
         (s.takeoff?.end ?? 0) > w.tick
       )
         continue
+      if (s.bow !== undefined && (e.parts.order.kind === 'attack' || e.parts.order.kind === 'bombard')) {
+        const rate = spec(w, e).turnRate!
+        const delta = ((s.bow * 32 - s.hull! + 384) % 256) - 128
+        s.hull = (s.hull! + Math.sign(delta) * Math.min(Math.abs(delta), rate) + 256) % 256
+        s.facing = s.bow
+        if (Math.abs(delta) <= rate) delete s.bow
+        continue
+      }
+      if (s.walk?.shift) {
+        if (s.retryAt > w.tick) continue
+        const at = position(e)
+        const veteran = trained(w.rules, e, 'faster') ? w.rules.strategy!.veteranSpeed : 100
+        const speed = Math.max(1, Math.floor((unit.speed * veteran * s.speedBoost) / 1000000))
+        if (walkStep(s.walk, at, at, prone(e) ? crawlSpeed(speed) : speed)) delete s.walk.shift
+        continue
+      }
       const end = goal(w, e),
         motor = e.parts.motor,
         p = position(e)
+      if (end?.drain) {
+        const site = end.drain,
+          d = spec(w, site),
+          corner = position(site),
+          jet = spec(w, e).jumpjet!
+        const top = Math.max(100, Math.trunc((unit.speed * s.speedBoost) / 100))
+        occupation ??= new Occupation(w)
+        const prior = s.flight?.disc,
+          oldX = prior?.x ?? p.x * 256,
+          oldY = prior?.y ?? p.y * 256
+        if (!prior || prior.target !== site.id || (!prior.arrived && w.tick >= s.scanAfter))
+          s.scanAfter =
+            w.tick +
+            (w.rules.strategy!.timing!.attackMissionRate ?? 14) +
+            w.random.below('weapon:disc-mission', 3)
+        const next = steerDisc(
+          s,
+          jet,
+          top,
+          p,
+          site.id,
+          corner.x * 256 + (d.width - 1) * 128,
+          corner.y * 256 + (d.height - 1) * 128,
+          occupation,
+        )
+        motor.credit = 0
+        motor.next = null
+        delete s.halt
+        if (s.flight?.height) s.parked = false
+        if (!same(p, next)) {
+          // A second disc waits outside an occupied air cell. It cannot
+          // overwrite the first link or share its roof position.
+          if (occupation.air.has(pointKey(w, next))) {
+            const c = s.flight!.disc!
+            c.x = oldX
+            c.y = oldY
+            c.arrived = false
+            s.flight!.speed = 0
+            continue
+          }
+          s.flightHeading = s.facing = facing(p, next)
+          occupation.move(e, next)
+          w.emit('unit:moved', { entity: e.id, unit: e.type, owner: e.owner, ...next })
+          for (const [zone, at] of Object.entries(w.rules.map.zones))
+            if (same(next, at))
+              w.emit('zone:entered', { zone, entity: e.id, unit: e.type, owner: e.owner, ...next })
+        }
+        continue
+      }
+      if (s.flight?.disc) delete s.flight.disc
+      if (end?.shift && s.walk) {
+        occupation ??= new Occupation(w)
+        const slots = [2, 3, 4].filter(
+          (slot) =>
+            slot !== s.subcell &&
+            occupation!.infantrySlot(p, slot) === slot &&
+            distanceSquared(standingPoint(p, infantryOffset(slot)), end.at) <= end.range ** 2,
+        )
+        if (slots.length) {
+          s.walk.slot = s.subcell = slots[w.random.below('movement:subcell', slots.length)]!
+          // A melee unit which cannot reach from the far side of
+          // the cell rebooks a slot, then steps on the fourth frame
+          // after arrival. A normal through-step has no such delay.
+          s.walk.shift = true
+          s.walk.wait = false
+          s.retryAt = w.tick + 3
+        }
+        continue
+      }
       if (s.halt && !same(p, s.halt.from)) delete s.halt
       const stepping = e.parts.order.kind === 'move' && motor.next !== null
       if (!end || (!stepping && distanceSquared(p, end.at) <= end.range ** 2)) {
@@ -429,6 +744,20 @@ export const navigation: System<Tactics> = {
           s.halt = { from: { ...p }, to: { ...motor.next }, credit: motor.credit }
         motor.next = null
         motor.credit = 0
+        delete s.throttle
+        delete s.hoverThrottle
+        if (e.parts.order.kind === 'attack') {
+          const jet = spec(w, e).jumpjet
+          if (jet && s.ascendAt !== undefined && w.tick >= s.ascendAt) {
+            s.flight ??= { height: 0, speed: 0, launch: 1 }
+            s.parked = false
+            delete s.ascendAt
+          }
+          if (s.flight) {
+            s.flight.speed = 0
+            if (jet && !s.deployed) s.flight.height = Math.min(jet.height, s.flight.height + jet.climb)
+          }
+        }
         if (e.parts.order.kind === 'move') {
           stop(e)
           if (s.mission?.kind === 'advance') s.mission = null
@@ -449,7 +778,14 @@ export const navigation: System<Tactics> = {
       }
       const next = route(w, e, end.at, end.range, occupied, occupation)
       e.parts.weapon.fireAt = null
+      if (next && !occupation.claim(e, routeKey(w.rules.map.width, w.rules.map.height, next))) {
+        // Keep the route while the winner enters this cell. Replan
+        // around an actual occupant, never chase the other truck's turn.
+        s.retryAt = w.tick + 4
+        continue
+      }
       if (!next) {
+        delete s.driveTurn
         motor.next = null
         motor.credit = 0
         continue
@@ -458,48 +794,252 @@ export const navigation: System<Tactics> = {
       const def = spec(w, e),
         delay = def.camouflageDelay
       if (delay) s.coverAt = w.tick + 1 + delay
+      // Drive nose-first onto the pad. The unloading mission turns the
+      // truck in place only after the movement step has finished.
       const heading = facing(p, next)
       const rate = def.turnRate
-      if (rate) {
+      if (s.driveTurn && (s.driveTurn.second ? s.driveTurn.to : s.driveTurn.from) !== heading)
+        delete s.driveTurn
+      if (rate && !s.driveTurn) {
+        if (
+          s.turret &&
+          !tagged(w.rules, e.type, 'opportunity') &&
+          (!w.rules.strategy?.timing || !tagged(w.rules, e.type, 'turret'))
+        )
+          delete s.turret
         // Hull and weapon bearings are independent. Do not charge a movement
         // step until the chassis has finished turning onto the route.
         const current = s.hull ?? s.facing * 32
         const delta = ((heading * 32 - current + 384) % 256) - 128
         s.hull = (current + Math.sign(delta) * Math.min(Math.abs(delta), rate) + 256) % 256
         s.facing = heading
-        if (delta) {
+        if (s.deckPhase !== undefined && def.group === 'naval' && !def.airWing) {
+          if (Math.abs(delta) > rate) s.bow = heading
+          else delete s.bow
+        }
+        // The native turn timer discards the fractional last turn.
+        // An initial 96/256 turn at ROT=5 costs 19 stationary frames.
+        const drifting = unit.movement === 'hover' && w.rules.strategy!.timing?.hover
+        if (!drifting && (w.rules.strategy!.timing ? Math.abs(delta) >= rate : delta !== 0)) {
           motor.next = null
           continue
         }
       } else s.facing = heading
+      if (
+        !s.driveTurn &&
+        rate &&
+        def.driveSteps === 163 &&
+        w.rules.strategy?.timing?.diagonalSteps === 227 &&
+        s.route[1] !== undefined &&
+        !p.under &&
+        !next.under
+      ) {
+        const after = routePoint(w.rules.map.width, w.rules.map.height, s.route[1])
+        const turn = !after.under && nextBend(heading, next, after)
+        if (turn) s.driveTurn = turn
+      }
       if (unit.movement === 'air') s.flightHeading = heading
       motor.next = next
       const map = surface(w)
-      const damage = e.parts.health.hp * 2 < unit.hp && def.group === 'vehicle' ? 75 : 100
-      const veteran = trained(w.rules, e, 'faster') ? w.rules.strategy!.veteranSpeed : 100
-      const ore = unit.movement !== 'air' && w.globals.economy!.deposits[pointKey(w, next)] ? 70 : 100
+      const rules = w.rules.strategy!
+      const timing = rules.timing
+      const damaged = timing
+        ? (def.group === 'vehicle' || def.group === 'naval') && e.parts.health.hp * 2 <= unit.hp
+        : def.group === 'vehicle' && e.parts.health.hp * 2 < unit.hp
+      // JumpjetSpeed is used directly by the airborne locomotor.
+      const veteran = !def.jumpjet && trained(w.rules, e, 'faster') ? rules.veteranSpeed : 100
+      const ore =
+        unit.movement !== 'air' && w.globals.economy!.deposits[pointKey(w, next)]
+          ? timing
+            ? (timing.oreSpeed[unit.movement] ?? 100)
+            : 70
+          : 100
       const uphill = unit.movement !== 'air' && level(map, next) > level(map, p) ? 80 : 100
-      motor.credit += Math.max(
-        1,
-        Math.floor((unit.speed * damage * veteran * uphill * s.speedBoost * ore) / 10000000000),
-      )
-      const cost = stepCost(p, next, terrainSpeed(map, unit.movement, next))
-      if (motor.credit < cost) continue
-      motor.credit -= cost
+      const speed = Math.max(1, Math.floor((unit.speed * veteran * uphill * s.speedBoost) / 1000000))
+      const walking = !!timing && def.group === 'infantry' && unit.movement !== 'air'
+      const freeStride = walking || (!!timing && unit.movement === 'hover')
+      const cost = stepCost(p, next, terrainSpeed(map, unit.movement, next), freeStride)
+      if (timing && def.driveSteps) {
+        // A drive track advances by a whole number of entries per tick.
+        const full = Math.max(1, Math.round((speed * def.driveSteps) / CELL))
+        const limit = Math.floor((full * ore * (damaged ? 3 : 4)) / 400)
+        let minimum = 0,
+          throttleStep = 0,
+          lower = 0,
+          upper = 1000
+        if (def.acceleration) {
+          const distance = Math.sqrt(distanceSquared(p, end.at)) - end.range
+          const carry = Math.round(((s.driveCarry ?? 0) * CELL) / def.driveSteps)
+          // Moving onto a specific tile uses the remaining geometric
+          // length. A one-tile diagonal starts inside the braking zone.
+          const remaining =
+            (end.range ? Math.ceil(distance / CELL) * CELL : distance) - motor.credit - carry
+          const prior = s.throttle ?? 0
+          upper = Math.min(1000, Math.floor(ore * (damaged ? 7.5 : 10)))
+          // At two cells and above the approach order aims half a
+          // cell deeper (0x4d56f0). For integer and short fractional
+          // ranges this selects the next cell beyond the firing one.
+          const deeper = end.range >= 2 * CELL && end.range % CELL <= CELL / 2
+          const brakeAt = timing.brakingDistance - (deeper ? 256 : 0)
+          const braking = Math.ceil(remaining / 100) < brakeAt
+          lower = braking ? timing.minimumThrottle : 0
+          throttleStep = braking ? -full * timing.deceleration : def.acceleration
+          s.throttle = Math.min(upper, Math.max(lower, prior + throttleStep))
+          // Custom low Speed values can round even the terminal throttle
+          // down to zero. Allow the initial acceleration delay, never a stall.
+          if (braking || s.throttle === upper) minimum = 1
+        }
+        const steps = Math.min(
+          Math.max(1, limit),
+          Math.max(minimum, Math.floor((full * (s.throttle ?? 1000)) / 1000)),
+        )
+        // Native tracks cross cell n at 163n+6 or 227n-2 entries.
+        // The unused entries persist between tracks even if the unit
+        // parked to load ore. Keep the public credit in map subunits.
+        const diagonal = p.x !== next.x && p.y !== next.y
+        const length = diagonal ? DIAGONAL : CELL
+        const bend = s.driveTurn?.second ? bendTrack(diagonal) : undefined
+        const track =
+          bend?.steps ??
+          (diagonal
+            ? (timing.diagonalSteps ?? Math.round((def.driveSteps * DIAGONAL) / CELL))
+            : def.driveSteps)
+        const threshold = bend?.threshold ?? (diagonal ? timing.diagonalThreshold : timing.driveThreshold)
+        const required = Math.ceil((cost * track) / length)
+        const completed = Math.round((motor.credit * track) / length) + (s.driveCarry ?? 0) + steps
+        if (s.driveTurn) s.hull = bendHull(s.driveTurn, completed / required)
+        if (completed < Math.max(1, required + threshold)) {
+          if (completed < 0) s.driveCarry = completed
+          else delete s.driveCarry
+          motor.credit = Math.round((Math.max(0, completed) * length) / track)
+          continue
+        }
+        s.driveCarry = completed - required
+        if (s.driveTurn) {
+          if (s.driveTurn.second) {
+            s.hull = s.driveTurn.to * 32
+            delete s.driveTurn
+            // Two bends cannot consume the same step. When the very
+            // next edge changes heading, the vehicle starts turning
+            // immediately at this center and loses the leftover credit.
+            if (rate && s.route[1] !== undefined) {
+              const after = routePoint(map.map.width, map.map.height, s.route[1])
+              const turn = ((facing(next, after) * 32 - s.hull + 384) % 256) - 128
+              if (Math.abs(turn) === 32) {
+                s.hull = (s.hull + Math.sign(turn) * Math.min(rate, 32) + 256) % 256
+                s.driveCarry = 0
+              }
+            }
+          } else s.driveTurn.second = true
+        }
+        // Crossing a track boundary updates the throttle a second time,
+        // without advancing the track index twice.
+        if (s.throttle !== undefined && throttleStep)
+          s.throttle = Math.min(upper, Math.max(lower, s.throttle + throttleStep))
+        motor.credit = 0
+      } else {
+        let stride = Math.max(
+          1,
+          Math.floor(
+            (unit.speed * veteran * uphill * s.speedBoost * ore * (damaged ? 75 : 100)) / 10000000000,
+          ),
+        )
+        if (timing && (def.jumpjet || def.fixedWing || unit.movement === 'hover')) {
+          const remaining = Math.max(
+            1,
+            Math.ceil((Math.sqrt(distanceSquared(p, end.at)) - motor.credit - end.range) / 100),
+          )
+          if (unit.movement === 'air') {
+            const moving = e.parts.order.kind === 'move'
+            // The open launch bay is not an obstacle. Counting its roof
+            // here sends a new jumpjet above cruise, then back down.
+            const factory = s.flight?.departing ? w.get(s.factory) : undefined
+            const onPad = (at: Point) =>
+              factory &&
+              at.x >= position(factory).x &&
+              at.x < position(factory).x + spec(w, factory).width &&
+              at.y >= position(factory).y &&
+              at.y < position(factory).y + spec(w, factory).height
+            if (s.flight?.departing && !onPad(p)) delete s.flight.departing
+            const clearance = def.jumpjet
+              ? Math.max(
+                  onPad(next) ? 0 : occupation.roof(next.x, next.y),
+                  onPad(p) ? 0 : Math.floor(occupation.roof(p.x, p.y) / 2),
+                )
+              : 0
+            stride = flightStride(
+              s,
+              def,
+              timing,
+              stride,
+              remaining,
+              moving,
+              remaining * 100 <= (end.drop ?? 0),
+              clearance,
+              tagged(w.rules, e.type, 'deploy-to-land'),
+            )
+            if (def.jumpjet && s.flight?.height) {
+              s.parked = false
+              delete s.ascendAt
+            }
+            if (moving && s.flight && def.jumpjet && !s.sortie && !s.wing) {
+              const slot =
+                s.flight.steering?.slot ??
+                (def.group === 'infantry' ? 2 + w.random.below('movement:air-subcell', 3) : 0)
+              stride = steerJet(
+                s.flight,
+                def.jumpjet,
+                stride,
+                heading,
+                remaining,
+                motor.credit,
+                cost,
+                slot,
+              )
+            }
+          } else if (timing.hover)
+            stride = hoverStride(s, timing.hover, stride, remaining, heading, rate ?? 1, motor.credit)
+        }
+        if (walking) {
+          if (prone(e)) stride = crawlSpeed(Math.floor(stride / 100)) * 100
+          const walk = (s.walk ??= { ...infantryOffset(s.subcell), slot: s.subcell, wait: true })
+          const worker = !!(s.factory && timing.slaveMiner && tagged(w.rules, e.type, 'worker'))
+          if (!worker || walk.wait)
+            walk.slot = occupation.infantrySlot(
+              next,
+              walk.slot || 2 + w.random.below('movement:subcell', 3),
+              worker ? e : undefined,
+            )
+          const hold = walk.wait
+          if (!walkStep(walk, p, next, Math.max(1, Math.floor(stride / 100)))) {
+            if (!hold) motor.credit = Math.min(cost, motor.credit + stride)
+            continue
+          }
+          motor.credit = 0
+        } else {
+          motor.credit += stride
+          if (motor.credit < cost) continue
+          motor.credit -= cost
+        }
+      }
       motor.next = null
       s.route.shift()
       s.blocked = 0
+      if (s.flight?.origin) delete s.flight.origin
       occupation.move(e, next)
       w.emit('unit:moved', { entity: e.id, unit: e.type, owner: e.owner, ...next })
       for (const [zone, at] of Object.entries(w.rules.map.zones))
         if (same(next, at))
           w.emit('zone:entered', { zone, entity: e.id, unit: e.type, owner: e.owner, ...next })
       if (e.parts.order.kind === 'move' && same(next, end.at)) {
+        if (s.yielding && s.mission?.kind === 'gather' && s.workAt)
+          s.workAt = Math.max(s.workAt, w.tick + 75)
         stop(e)
         if (s.mission?.kind === 'advance') s.mission = null
         if (tagged(w.rules, e.type, 'worker') && s.factory && !s.mission)
           s.mission = { kind: 'gather', target: null, returning: false }
       }
     }
+    if (w.rules.strategy?.timing) collectSupplies(w)
   },
 }

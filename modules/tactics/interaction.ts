@@ -1,6 +1,22 @@
+import { postOpen } from './garrison.js'
 import { allied } from './model.js'
 import { building } from './foundation.js'
-import type { ReadRules, Point } from './model.js'
+import type { ReadRules, Point, ReadActor } from './model.js'
+
+// Use the same eligibility for the cursor, direct orders and a reloading kit.
+export function canDisguiseAs(
+  rules: ReadRules,
+  spy: Pick<ReadActor, 'id' | 'type' | 'owner'>,
+  target: Pick<ReadActor, 'id' | 'type' | 'owner'>,
+) {
+  return (
+    spy.id !== target.id &&
+    !!target.owner &&
+    rules.units[spy.type]!.tags.includes('disguise') &&
+    (target.owner === spy.owner || !allied(rules, spy.owner, target.owner)) &&
+    rules.strategy!.products[target.type]!.group === 'infantry'
+  )
+}
 
 // The service area is fixed by the layout. Neither damage nor the current
 // state of a repair hut is part of this query.
@@ -53,11 +69,49 @@ interface Contact {
   used?: number | undefined
   firstPassenger?: string | undefined
   elite?: boolean
+  ammo?: number | undefined
   controlled?: boolean | undefined
   links?: number | undefined
   lifted?: boolean | undefined
   bomb?: boolean | undefined
 }
+// Tesla infantry use their ElectricAssault secondary on a friendly
+// Overpowerable structure. Ordinary force-fire remains a damage order.
+type Identity = Pick<Contact, 'owner' | 'type'>
+export function canCharge(rules: ReadRules, from: Identity, to: Identity) {
+  const config = rules.strategy,
+    secondary = config?.products[from.type]?.secondary
+  return !!(
+    secondary &&
+    config!.weapons[secondary]?.electricAssault &&
+    from.owner &&
+    to.owner &&
+    allied(rules, from.owner, to.owner) &&
+    rules.units[to.type]?.tags.includes('overpowerable')
+  )
+}
+
+// BuildingClass 0x44010D discards soldiers which no longer target the
+// building. A link starts when the first bolt lands, not on proximity.
+export function chargers(rules: ReadRules, units: Iterable<ReadActor>, tower: ReadActor, tick: number) {
+  let n = 0
+  for (const a of units) {
+    const s = a.parts.service
+    if (
+      s?.chargeTarget !== tower.id ||
+      a.parts.order.kind !== 'attack' ||
+      a.parts.order.target !== tower.id ||
+      s.disabledUntil > tick ||
+      s.frozenUntil > tick ||
+      s.lift ||
+      !canCharge(rules, a, tower)
+    )
+      continue
+    if (++n === 3) break
+  }
+  return n
+}
+
 export function entryAction(rules: ReadRules, e: Contact, b: Contact) {
   const products = rules.strategy!.products
   const tagged = (type: string, tag: string) => rules.units[type]!.tags.includes(tag)
@@ -110,7 +164,19 @@ export function entryAction(rules: ReadRules, e: Contact, b: Contact) {
         ? 'sabotage'
         : 'capture'
     if (!friend && b.owner && tagged(e.type, 'spy') && tagged(b.type, 'spyable')) return 'spy'
-    if (ally && tagged(b.type, 'grinder') && group !== 'aircraft') return 'grind'
+    if (friend && infantry && rules.units[e.type]!.movement !== 'air') {
+      if (tagged(b.type, 'clinic') && e.hp < rules.units[e.type]!.hp) return 'treat'
+      if (tagged(b.type, 'armory') && !e.elite && (!d.ammo || (b.ammo ?? d.ammo) > 0)) return 'train'
+    }
+    if (ally && tagged(b.type, 'grinder') && group !== 'aircraft') {
+      // The RA2 cloning vats accept infantry. A standalone YR grinder
+      // has neither absorption flag and also takes ground vehicles.
+      if (
+        (!tagged(b.type, 'bio') && !tagged(b.type, 'unit-absorb')) ||
+        tagged(b.type, infantry ? 'bio' : 'unit-absorb')
+      )
+        return 'grind'
+    }
     if (
       ally &&
       ((tagged(b.type, 'depot') && group === 'vehicle') ||
@@ -131,9 +197,20 @@ export function entryAction(rules: ReadRules, e: Contact, b: Contact) {
       return 'return'
   }
   if (!d.occupants || e.passengers) return null
+  if (
+    ally &&
+    building(d) &&
+    ((infantry && tagged(b.type, 'bio')) || (group === 'vehicle' && tagged(b.type, 'unit-absorb')))
+  ) {
+    if (engineer && tagged(b.type, 'bio')) return null
+    // The reactor has one seat per passenger. SizeLimit is checked on
+    // boarding but a size-2 Brute still produces the same power as a GI.
+    return b.passengers < d.occupants && products[e.type]!.size <= d.loadLimit ? 'load' : null
+  }
   const used = b.used ?? b.passengers
   if (tagged(b.type, 'tankbunker')) {
-    if (b.passengers || products[e.type]!.size > d.loadLimit) return null
+    if (b.passengers || products[e.type]!.size > d.loadLimit || products[e.type]!.bunkerable === false)
+      return null
   } else if (used + products[e.type]!.size > d.occupants || products[e.type]!.size > d.loadLimit)
     return null
   if (
@@ -141,10 +218,9 @@ export function entryAction(rules: ReadRules, e: Contact, b: Contact) {
       (ally && building(d) && tagged(b.type, 'open') && !tagged(b.type, 'tankbunker'))) &&
     infantry &&
     tagged(e.type, 'occupy') &&
-    b.hp * 3 > rules.units[b.type]!.hp
+    postOpen(rules, b.hp, rules.units[b.type]!.hp)
   )
     return 'load'
-  if (ally && infantry && tagged(b.type, 'bio')) return 'load'
   if (ally && group === 'vehicle' && tagged(b.type, 'tankbunker')) return 'load'
   if (
     ally &&

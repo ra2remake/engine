@@ -1,9 +1,24 @@
+import { stageDelay, stagePayment } from './timing.js'
+import { emptyPost, infantryPost, escapePost } from './garrison.js'
+import { parachuteHeight } from './parachute.js'
+import { leptonDistance, missilePosition } from './trajectory.js'
+import { percentFloor, powerOutput } from './precision.js'
+import { copyExperience } from './veterancy.js'
 import { DepositSearch } from './deposits.js'
 import { building, footprint, siteClear, withinBase, ring } from './foundation.js'
 export { footprint, ring, building } from './foundation.js'
-import { allied, position, spawnUnit, terrainSpeed, CELL, distanceSquared } from './model.js'
+import { allied, facing, position, spawnUnit, terrainSpeed, CELL, distanceSquared } from './model.js'
 import type { GameWorld, Actor, ReadActor, ReadRules, Point } from './model.js'
-import type { Product, House, Lane, Economy, Passenger } from './strategy.js'
+import type {
+  BuildJob,
+  Product,
+  House,
+  Lane,
+  Economy,
+  Passenger,
+  PriceGroups,
+  Service,
+} from './strategy.js'
 import type { DeepReadonly } from '../../packages/contracts/data.js'
 import { cellKey, connectedTo } from './path.js'
 export type Blueprint = DeepReadonly<Product>
@@ -20,12 +35,43 @@ export const level = (rules: ReadRules, p: Point) =>
       : rules.map.levels?.[p.y]?.[p.x]) ?? '0',
     32,
   )
+// A missile on its rail has a visible tilt and height, but does not
+// yet count as a flying contact for targeting or airburst damage.
+export function onRail(w: GameWorld, e: ReadActor) {
+  const missile = e.parts.missile
+  if (!missile) return false
+  const arm = w.rules.strategy!.weapons[missile.shot.weapon]!
+  return arm.flight?.course?.initialPitch !== undefined && w.tick <= missile.launch + (arm.windup ?? 0)
+}
+export function airHeight(w: GameWorld, e: Actor) {
+  if (e.parts.missile) return missilePosition(w.rules, e, w.tick).lift ?? 0
+  const s = service(e),
+    timing = w.rules.strategy!.timing
+  if (s.lift?.course) return s.lift.course.height
+  if (timing?.parachuteMaxFallRate && s.droppingUntil && s.droppingUntil > w.tick)
+    return parachuteHeight(timing, s.droppingUntil - w.tick)
+  return s.flight?.height ?? spec(w, e).jumpjet?.height ?? timing?.flightLevel ?? 0
+}
 export const clamp = (n: number, a: number, b: number) => Math.max(a, Math.min(n, b))
 export function nearest(origin: Point, anchor: Point, d: Pick<Product, 'width' | 'height'>) {
   return {
     x: clamp(origin.x, anchor.x, anchor.x + d.width - 1),
     y: clamp(origin.y, anchor.y, anchor.y + d.height - 1),
   }
+}
+// The force shield checks each allied building's geometric centre,
+// including half-cell offsets for even foundations (0x447ac0).
+export function withinForceShield(
+  rules: ReadRules,
+  at: Point,
+  anchor: Point,
+  d: Pick<Product, 'width' | 'height'>,
+  radius: number,
+) {
+  const x = (anchor.x - at.x) * 256 + (d.width - 1) * 128
+  const y = (anchor.y - at.y) * 256 + (d.height - 1) * 128
+  const z = (level(rules, anchor) - level(rules, at)) * 104
+  return leptonDistance(x, y, z) < radius * 256
 }
 export function nearActor(w: GameWorld, at: Point, actor: ReadActor) {
   return nearest(at, position(actor), spec(w, actor))
@@ -67,12 +113,21 @@ export function collapsed(w: GameWorld, gaps = brokenDeck(w)) {
 // A deployed aircraft reserves its ground cell as well as the air slot
 // it will need for takeoff. A parked fighter on a pad does not block ground.
 export function landedEmplacement(rules: ReadRules, e: ReadActor) {
-  return !!e.parts.service?.deployed && tagged(rules, e.type, 'deploy-to-land')
+  const s = e.parts.service
+  return (
+    !!(s?.deployed || (s?.deployment?.reverse && s.parked)) && tagged(rules, e.type, 'deploy-to-land')
+  )
 }
 export function occupiedCells(w: GameWorld, ignore = 0, air = false) {
   const set = air ? new Set<number>() : collapsed(w)
   for (const e of w.entities()) {
-    if (e.id === ignore || e.parts.missile || e.parts.service?.lift) continue
+    if (
+      e.id === ignore ||
+      e.parts.missile ||
+      e.parts.service?.lift ||
+      e.parts.service?.mineRestUntil !== undefined
+    )
+      continue
     const d = w.rules.strategy?.products[e.type]
     if ((w.rules.units[e.type]!.movement === 'air') !== air && (air || !landedEmplacement(w.rules, e)))
       continue
@@ -116,6 +171,10 @@ export interface Network {
   low: boolean
   radar: boolean
   providers: Set<string>
+  costBonus?: PriceGroups[]
+  purifiers: number
+  psychic?: ReadActor[]
+  care: { hospital: number; workshop: number }
   counts: Map<string, number>
   factories: Map<Lane, ReadActor[]>
   pads: number
@@ -135,8 +194,12 @@ export function network(
     factories = new Map<Lane, ReadActor[]>()
   const strategy = rules.strategy!
   const independent = new Set<string>()
+  let costBonus: PriceGroups[] | undefined
+  let psychic: ReadActor[] | undefined
   let supply = 0,
     demand = 0,
+    purifiers = 0,
+    care = { hospital: 0, workshop: 0 },
     radar = false,
     pads = 0,
     aircraft = 0,
@@ -148,20 +211,33 @@ export function network(
       s = e.parts.service!
     counts.set(e.type, (counts.get(e.type) ?? 0) + 1)
     if (d.group === 'aircraft' && !s.sortie) aircraft++
-    if (s.disabledUntil > tick) {
+    if (s.disabledUntil > tick || s.frozenUntil > tick) {
       if (!rules.units[e.type]!.speed) disabledBuildings = true
       continue
     }
     if (d.power < 0) demand -= d.power
     const def = rules.units[e.type]!
-    if (d.power > 0) {
-      const bonus = d.extraPower && def.tags.includes('bio') ? s.passengers.length * d.extraPower : 0
-      supply += Math.ceil(((d.power + bonus) * e.parts.health.hp) / def.hp)
-    }
+    const bonus =
+      d.extraPower && (def.tags.includes('bio') || def.tags.includes('unit-absorb'))
+        ? s.passengers.length * d.extraPower
+        : 0
+    if (strategy.timing) {
+      const output = Math.max(0, d.power) + Math.max(0, bonus)
+      if (output) supply += powerOutput(output, e.parts.health.hp, def.hp)
+    } else if (d.power > 0) supply += Math.ceil(((d.power + bonus) * e.parts.health.hp) / def.hp)
+    // HouseClass::RecalculateCostMultipliers (0x50BF60) accumulates
+    // the five factors, including plants without power.
+    if (d.costBonus) (costBonus ??= []).push(d.costBonus)
+    if (d.psychicDetectionRadius && building(d) && !s.sale && (s.buildUntil ?? 0) <= tick)
+      (psychic ??= []).push(e)
     providers.add(e.type)
     for (const p of d.provides) {
       providers.add(p)
-      if (!d.powered) independent.add(p)
+      if (p === 'purifier') purifiers++
+      if (p === 'hospital' || p === 'workshop') care[p]++
+      // A spy satellite reveals the map even in low power. An ordinary
+      // powered provider in a custom ruleset still follows its grid.
+      if (!d.powered || (p === 'satellite' && def.tags.includes('satellite'))) independent.add(p)
     }
     if (s.grant) providers.add(s.grant)
     for (const lane of d.producers) {
@@ -176,7 +252,9 @@ export function network(
   }
   const low = h.blackout > tick || demand > supply
   if (low) {
-    for (const p of ['discount', 'purifier', 'satellite']) if (!independent.has(p)) providers.delete(p)
+    if (!independent.has('satellite')) providers.delete('satellite')
+    if (!strategy.timing)
+      for (const p of ['purifier', 'discount']) if (!independent.has(p)) providers.delete(p)
   }
   return {
     supply: h.blackout > tick ? 0 : supply,
@@ -184,6 +262,17 @@ export function network(
     low,
     radar: !!rules.map.match?.alwaysRadar || (radar && !low),
     providers,
+    purifiers,
+    ...(psychic
+      ? {
+          psychic: psychic.filter((e) => {
+            const d = strategy.products[e.type]!
+            return !low || !d.powered || d.power >= 0
+          }),
+        }
+      : {}),
+    ...(costBonus ? { costBonus } : {}),
+    care,
     counts,
     factories,
     pads,
@@ -191,6 +280,51 @@ export function network(
     recovering,
     disabledBuildings,
   }
+}
+function productionPower(rules: ReadRules, grid: Network) {
+  const cfg = rules.strategy!
+  return grid.low
+    ? clamp(
+        Math.floor((200 * grid.supply) / Math.max(1, grid.demand)) - 100,
+        cfg.lowPowerMin,
+        cfg.lowPowerMax,
+      )
+    : 100
+}
+export function factoryRate(rules: ReadRules, grid: Network, count: number) {
+  let rate = productionPower(rules, grid) * 10
+  for (let i = 1; i < count && rate < 20000; i++)
+    rate = Math.min(20000, Math.floor((rate * 100) / rules.strategy!.multipleFactory))
+  return rate
+}
+
+// The observer uses the same step as the factory, without spending credits
+// or advancing the timer.
+export function productionStep(rules: ReadRules, grid: Network, job: Readonly<BuildJob>, count: number) {
+  const cfg = rules.strategy!
+  const d = cfg.products[job.type]!
+  const full = d.time * 1000
+  const timing = d.factoryTiming
+  if (timing) {
+    const progress = full / timing.stages
+    const work = Math.min(full, job.work + progress)
+    return {
+      ticks: stageDelay(timing, productionPower(rules, grid), count, cfg.multipleFactory),
+      work,
+      paid: stagePayment(job.cost, work / progress, timing.stages),
+    }
+  }
+  const work = Math.min(full, job.work + factoryRate(rules, grid, count))
+  return { ticks: 1, work, paid: Math.floor((job.cost * work) / full) }
+}
+
+// The array locates divers directly. This contact follows the live
+// powered site, without permanently exploring the surrounding water.
+export function psychicSonar(rules: ReadRules, grid: Network, at: Point) {
+  return !!grid.psychic?.some((site) => {
+    const radius = rules.strategy!.products[site.type]!.sensors
+    return radius && distanceSquared(center(rules, site), at) <= (radius * CELL) ** 2
+  })
 }
 export const gridFor = (w: GameWorld, id: number) =>
   network(w.rules, w.entities(), house(w, id), id, w.tick)
@@ -227,12 +361,49 @@ export function eligibleFactories(
     return side === d.faction || (!side && h.faction === d.faction)
   })
 }
+// Group bonuses in compiled rules are exact millionths. Stack before
+// flooring the final cost (0x711F00). Discounts leave build times alone.
+function discounted(amount: number, group: keyof PriceGroups, plants: PriceGroups[]) {
+  const scale = 1000000
+  if (plants.length === 1) {
+    const product = amount * plants[0]![group]
+    if (Number.isSafeInteger(product)) return Math.min(100000000, Math.floor(product / scale))
+  }
+  let numerator = BigInt(amount),
+    denominator = 1n
+  for (const plant of plants) {
+    const factor = plant[group]
+    if (!factor) return 0
+    if (factor === scale) continue
+    numerator *= BigInt(factor)
+    denominator *= BigInt(scale)
+  }
+  return Math.min(100000000, Number(numerator / denominator))
+}
 export function price(rules: ReadRules, grid: Network, type: string) {
   const cost = rules.units[type]!.cost,
     d = rules.strategy!.products[type]!
+  if (grid.costBonus && d.group !== 'civilian') {
+    const group = d.group === 'naval' ? 'vehicle' : d.group
+    return discounted(cost, group, grid.costBonus)
+  }
   return (d.group === 'vehicle' || d.group === 'naval') && grid.providers.has('discount')
     ? Math.floor((cost * rules.strategy!.industrialCost) / 100)
     : cost
+}
+export function saleRefund(rules: ReadRules, e: ReadActor, grid: Network) {
+  const unit = rules.units[e.type]!,
+    strategy = rules.strategy!,
+    d = strategy.products[e.type]!
+  if (unit.tags.includes('wall')) return 0
+  if (!strategy.timing)
+    return Math.floor((unit.cost * e.parts.health.hp * strategy.refund) / (unit.hp * 100))
+  // 0x70ADA0 -> 0x711F60. PlayerControl uses RefundPercent only
+  // without an explicit Soylent. Damage does not reduce either value.
+  if (d.recycleValue) return d.recycleValue
+  const base = Math.max(0, unit.cost - (d.bonus ? rules.units[d.bonus]!.cost : 0))
+  const group = d.group === 'naval' ? 'vehicle' : d.group === 'civilian' ? 'structure' : d.group
+  return percentFloor(grid.costBonus ? discounted(base, group, grid.costBonus) : base, strategy.refund)
 }
 // Re-evaluate structural prerequisites without counting a queued item
 // against its own build limit or parking space.
@@ -289,6 +460,8 @@ export function constructionCells(w: GameWorld, ignore = 0) {
     if (e.id !== ignore && to && w.rules.units[e.type]!.movement !== 'air') used.add(pointKey(w, to))
   }
   for (const k of Object.keys(w.globals.economy!.deposits)) used.add(Number(k))
+  for (const p of Object.values(w.globals.economy!.rubble ?? {}))
+    for (const tile of footprint(p, w.rules.strategy!.products[p.type]!)) used.add(pointKey(w, tile))
   return used
 }
 export function placement(
@@ -325,6 +498,11 @@ export function placement(
     p.x + width > origin.x &&
     p.y < origin.y + d.height &&
     p.y + height > origin.y
+  if (w.globals.economy!.rubble)
+    for (const p of Object.values(w.globals.economy!.rubble)) {
+      const shape = w.rules.strategy!.products[p.type]!
+      if (overlaps(p, shape.width, shape.height)) return false
+    }
   let anchored = deploy
   for (const e of w.entities()) {
     const other = spec(w, e),
@@ -341,6 +519,7 @@ export function placement(
       anchored = true
     if (
       e.id === ignore ||
+      e.parts.service?.mineRestUntil !== undefined ||
       e.parts.service?.lift ||
       (w.rules.units[e.type]!.movement === 'air' && !landedEmplacement(w.rules, e))
     )
@@ -363,6 +542,10 @@ export function initializeEconomy(w: GameWorld) {
     strikes: [],
     scans: [],
   }
+  const strength = w.rules.strategy!.bridgeStrength
+  if (strength)
+    for (const k of options.brokenBridges ?? [])
+      for (const cell of options.bridges[k]?.keys ?? []) economy.bridgeDamage[cell] = strength
   for (const player of w.state.players)
     economy.houses[player] = {
       credits: options.credits,
@@ -385,16 +568,55 @@ export function startMining(e: Actor, target: Point | null = null) {
   service(e).mission = { kind: 'gather', target, returning: false }
   service(e).workAt = 0
 }
+// Guard tests a parked slave miner's idle timer (0x74082a, 0x744118).
+// The manager acts on its own 10-frame cycle after that poll. A direct
+// harvest order does not wait for an idle miner to wake up.
+export function assignMiner(w: GameWorld, e: Actor) {
+  startMining(e)
+  const t = w.rules.strategy?.timing
+  const mine = t?.slaveMiner
+  if (!mine || !spec(w, e).worker) return
+  let check = w.tick + 1
+  while (check <= w.tick + mine.kickFrameDelay)
+    check += (t.guardMissionRate ?? 26) + w.random.below('harvest:guard', 3)
+  service(e).workAt = Math.ceil(check / mine.managerRate) * mine.managerRate
+}
 export function emitUnit(w: GameWorld, owner: number, type: string, p: Point) {
   const e = spawnUnit(w, { ...p, owner, type })
-  if (tagged(w.rules, type, 'miner') && !tagged(w.rules, type, 'worker')) startMining(e)
+  if (tagged(w.rules, type, 'miner') && !tagged(w.rules, type, 'worker')) assignMiner(w, e)
   w.emit('unit:spawned', { entity: e.id, unit: type, owner, ...p })
   return e
 }
 export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
   const remaining: Passenger[] = []
-  for (const passenger of service(e).passengers) {
-    let exit = findExit(w, position(e), passenger.type, spec(w, e))
+  const crew = service(e).passengers
+  const post = infantryPost(w.rules, e.type)
+  const movement = crew[0] && w.rules.units[crew[0].type]!.movement
+  // Only ground infantry in the same garrison share an exit. Transports
+  // and tank bunkers keep their own unload and blocked-exit behaviour.
+  let evacuation: ReturnType<typeof escapePost>
+  if (
+    post &&
+    movement &&
+    movement !== 'air' &&
+    crew.every(
+      (p) =>
+        p.owner === crew[0]!.owner &&
+        w.rules.units[p.type]!.movement === movement &&
+        w.rules.strategy!.products[p.type]!.group === 'infantry',
+    )
+  ) {
+    const taken = occupiedCells(w),
+      floor = surface(w)
+    evacuation = escapePost(
+      position(e),
+      spec(w, e),
+      (p) => !!terrainSpeed(floor, movement, p) && !taken.has(pointKey(w, p)),
+    )
+  }
+  for (const passenger of crew) {
+    const place = evacuation?.places.shift()
+    let exit = place?.cell ?? findExit(w, position(e), passenger.type, spec(w, e))
     // The wreck will leave the map before movement resumes. Its cell
     // can be the only dry exit, e.g. on a one-tile island.
     if (!exit && e.parts.health.hp <= 0 && !building(spec(w, e))) {
@@ -411,18 +633,60 @@ export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
       continue
     }
     const soldier = emitUnit(w, passenger.owner, passenger.type, exit)
+    if (place && evacuation) {
+      const s = service(soldier),
+        { mouth } = evacuation
+      s.facing = facing(mouth, exit)
+      s.subcell = place.slot
+      s.walk = {
+        x: (mouth.x - exit.x) * 256,
+        y: (mouth.y - exit.y) * 256,
+        slot: place.slot,
+        shift: true,
+        wait: false,
+      }
+    }
     if (passenger.charge) {
       const { bomb, boarded } = passenger.charge
       service(soldier).bomb = { ...bomb, due: bomb.due + w.tick - boarded }
     }
     if (e.parts.health.hp <= 0 && !building(spec(w, e))) service(soldier).origin = 'survivor'
     soldier.parts.health.hp = passenger.hp
-    service(soldier).xp = passenger.xp
+    copyExperience(service(soldier), passenger)
+    if (service(e).bunker) {
+      soldier.parts.weapon = { ...e.parts.weapon, fireAt: null }
+      service(soldier).burst = service(e).burst
+      const driver = service(soldier),
+        host = service(e)
+      driver.facing = host.facing
+      if (host.turret) driver.turret = { ...host.turret }
+      if (host.lastTurretShot !== undefined) driver.lastTurretShot = host.lastTurretShot
+    }
+    if (passenger.gun) {
+      soldier.parts.weapon.readyAt = passenger.gun.readyAt
+      soldier.parts.weapon.heat = passenger.gun.heat
+      const captive = passenger.gun.captive ? w.get(passenger.gun.captive) : undefined
+      if (captive && captive.parts.control.controller === e.id) {
+        e.parts.control.links = e.parts.control.links.filter((id) => id !== captive.id)
+        soldier.parts.control.links.push(captive.id)
+        captive.parts.control.controller = soldier.id
+        captive.owner = soldier.owner
+      }
+    }
     if (passenger.disguise) service(soldier).disguise = passenger.disguise
     if (passenger.resume && keepBlocked)
       service(soldier).plan = { active: null, remaining: [passenger.resume], started: w.tick }
   }
   service(e).passengers = remaining
+  if (!remaining.length && post) emptyPost(w, e)
+  if (!remaining.length && service(e).bunker) {
+    delete service(e).bunker
+    delete service(e).turret
+    delete service(e).lastTurretShot
+    delete service(e).hull
+    service(e).burst = 0
+    e.parts.weapon = { readyAt: w.tick, fireAt: null, heat: 0 }
+  }
   if (!remaining.length && tagged(w.rules, e.type, 'garrison')) {
     e.owner = 0
     e.parts.control.originalOwner = 0
@@ -434,9 +698,22 @@ export function arrived(w: GameWorld, e: ReadActor, target: ReadActor) {
   return distanceSquared(position(e), nearActor(w, position(e), target)) <= 2 * CELL * CELL
 }
 
-// Charge against the remaining damage. Rounding the price of every step up
-// separately makes small, frequent repairs cost more than the configured rate.
-export function repairCost(price: number, hp: number, missing: number, gain: number, percent: number) {
+export function repairCost(
+  price: number,
+  hp: number,
+  missing: number,
+  gain: number,
+  percent: number,
+  nativeStep?: number,
+) {
+  if (missing <= 0 || gain <= 0) return 0
+  if (nativeStep) {
+    // 0x7120D0 uses two integer divisions. The last partial heal is
+    // charged at full price, then 0x4508C6 clamps the restored HP.
+    const steps = Math.max(1, Math.floor(hp / nativeStep))
+    return Math.max(1, percentFloor(Math.floor(price / steps), percent))
+  }
+  // Custom rules without native timing distribute the fee over damage.
   const due = (amount: number) => Math.ceil((amount * price * percent) / (100 * hp))
   return due(missing) - due(Math.max(0, missing - gain))
 }
@@ -446,8 +723,25 @@ export function buildingRepair(rules: ReadRules, type: string, hp: number) {
     policy = rules.strategy!
   const missing = unit.hp - hp
   const healed = Math.min(missing, policy.repairStep)
-  return { healed, cost: repairCost(unit.cost, unit.hp, missing, healed, policy.repairRate) }
+  const free = policy.timing && policy.products[type]!.bonus
+  const amount = Math.max(0, unit.cost - (free ? rules.units[free]!.cost : 0))
+  return {
+    healed,
+    cost: repairCost(
+      amount,
+      unit.hp,
+      missing,
+      healed,
+      policy.repairRate,
+      policy.timing ? policy.repairStep : undefined,
+    ),
+  }
 }
+// The original decrements the newly armed timer on the same tick.
+// Preserve the configured ProduceCashDelay in rules and in the editor.
+export const incomeInterval = (rules: ReadRules, delay: number) =>
+  Math.max(1, delay - Number(!!rules.strategy?.timing))
+
 export function occupationBenefits(w: GameWorld, e: Actor, owner: number, first: boolean) {
   const d = spec(w, e),
     s = service(e),
@@ -456,7 +750,7 @@ export function occupationBenefits(w: GameWorld, e: Actor, owner: number, first:
     h.credits += d.initial
     h.passiveIncome += d.initial
   }
-  s.paidAt = w.tick + d.incomeDelay
+  s.paidAt = w.tick + incomeInterval(w.rules, d.incomeDelay)
   if (!d.grants.length) return
   s.grant = ''
   const known = new Set<string>(h.spyTech)
@@ -483,18 +777,48 @@ export function occupationBenefits(w: GameWorld, e: Actor, owner: number, first:
   })
   if (options.length) s.grant = options[w.random.below('science:secret', options.length)]!
 }
+// A limboed attacker keeps its own health, promotions and running reload.
+// A normal kill vacates the host cell. When a squid unhooks first, the
+// ship is still there. 0x62A4A0 selects one of its two perpendiculars.
+export function restoreParasite(
+  w: GameWorld,
+  e: Actor,
+  attached: NonNullable<Service['infected']>,
+  alongside = false,
+) {
+  if (house(w, attached.owner).eliminated) return
+  const squid = w.rules.strategy!.products[attached.type]!.group === 'naval'
+  if (!squid && w.tick < (attached.suppressedUntil ?? 0)) return
+  const at = position(e)
+  const facing = service(e).facing
+  const side = facing <= 2 ? facing + 2 : facing - 2
+  const preferred = alongside
+    ? { x: at.x + [0, 1, 1, 1, 0, -1, -1, -1][side]!, y: at.y + [-1, -1, 0, 1, 1, 1, 0, -1][side]! }
+    : at
+  const ignore = alongside ? 0 : e.id
+  const movement = w.rules.units[attached.type]!.movement
+  const exit =
+    terrainSpeed(surface(w), movement, preferred) && !occupiedCells(w, ignore).has(pointKey(w, preferred))
+      ? preferred
+      : findExit(w, at, attached.type, undefined, 6, ignore)
+  if (!exit) return
+  const unit = emitUnit(w, attached.owner, attached.type, exit)
+  unit.parts.health.hp = attached.hp ?? unit.parts.health.hp
+  copyExperience(service(unit), { ...attached, xp: attached.xp ?? 0 })
+  if (alongside) {
+    service(unit).facing = side
+    if (w.rules.strategy!.products[unit.type]!.turnRate) service(unit).hull = side * 32
+  }
+  unit.parts.weapon.readyAt = Math.max(w.tick, attached.readyAt ?? 0)
+  return unit
+}
 // A parasite is stored in its host until the host disappears from this cell.
 export function shedParasite(w: GameWorld, e: Actor) {
   const s = service(e),
     attached = s.infected
   if (!attached || w.rules.strategy!.products[attached.type]!.group === 'naval') return
   s.infected = null
-  if (
-    !attached.damaged &&
-    !house(w, attached.owner).eliminated &&
-    terrainSpeed(surface(w), w.rules.units[attached.type]!.movement, position(e))
-  )
-    emitUnit(w, attached.owner, attached.type, { ...position(e) })
+  restoreParasite(w, e, attached)
 }
 // Path partitions key on the immutable rules instance. Derive a fresh map
 // only when a span changes, never mutate the shared rules or serialize caches.

@@ -7,6 +7,10 @@ export function transferBuilding(w: GameWorld, b: Actor, owner: number) {
   const s = service(b),
     previous = b.owner
   occupationBenefits(w, b, owner, !previous)
+  if (w.rules.strategy!.products[b.type]!.needsEngineer) {
+    if (owner) s.commissioned = true
+    else delete s.commissioned
+  }
   delete s.announced
   s.charge = 0
   s.repairing = false

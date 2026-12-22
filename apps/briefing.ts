@@ -93,6 +93,7 @@ export function occupied(
   rows: readonly Row[],
   minerals: Iterable<Point>,
   broken?: ReadonlySet<number>,
+  rubble?: readonly (Point & { type: string })[],
 ) {
   const blocked = new Set<number>(b.obstacles)
   // Breached walls free cells. A collapsed bridge instead removes a route.
@@ -106,5 +107,8 @@ export function occupied(
     else for (const p of footprint(row, size)) blocked.add(p.y * b.width + p.x)
   }
   for (const p of minerals) blocked.add(p.y * b.width + p.x)
+  if (rubble)
+    for (const p of rubble)
+      for (const tile of footprint(p, b.products[p.type]!)) blocked.add(tile.y * b.width + tile.x)
   return blocked
 }

@@ -20,6 +20,7 @@ export interface Launch {
   colors: string[]
 }
 const fields = [
+  'seatIds',
   'teams',
   'sides',
   'slots',
@@ -29,6 +30,8 @@ const fields = [
   'credits',
   'tech',
   'crates',
+  'cratePlayers',
+  'computerPlayers',
   'fog',
   'explored',
   'redeploy',
@@ -107,6 +110,11 @@ function validateLaunch(data: RecordData) {
   )
   check(Array.isArray(bots), 'INVALID_CONTROLLERS')
   const count = integer(bots.length, 'players', 1, 16)
+  if (launch.options.seatIds !== undefined) {
+    const ids = launch.options.seatIds.split(',').map(Number)
+    check(ids.length === count && new Set(ids).size === count, 'INVALID_SEATS')
+    for (const id of ids) integer(id, 'seat', 1, 16)
+  }
   const countries = launch.options.sides?.split(',')
   if (countries) {
     check(countries.length === count, 'INVALID_SLOT_COUNT')
@@ -115,7 +123,7 @@ function validateLaunch(data: RecordData) {
   for (const key of ['teams', 'slots']) {
     const slots = (launch.options[key] ?? '').split(',').filter(Boolean)
     check(!slots.length || slots.length === count, 'INVALID_SLOT_COUNT')
-    for (const slot of slots) integer(Number(slot), 'slot', 0, key === 'teams' ? 16 : 15)
+    for (const slot of slots) integer(Number(slot), 'slot', 0, key === 'teams' ? 8 : 15)
   }
   check(
     Array.isArray(launch.colors) &&

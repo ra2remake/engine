@@ -49,6 +49,8 @@ export interface MapEntry {
   sourcePack?: string
   additionalProviders?: string[]
   userMap?: boolean
+  checksum?: string
+  lobby?: import('./lobby.js').LobbyRules
   controllers?: import('../packages/contracts/data.js').Fields
   mapMod?: string
   variant?: 'paired'
@@ -62,7 +64,13 @@ export interface MapEntry {
 }
 
 export interface MapObject extends Point {
+  /** Authored INI name when the object needs a portable MOD identifier. */
+  nativeType?: string
   sourceId?: string
+  veterancy?: number
+  direction?: number
+  subcell?: number
+  mission?: 'Guard' | 'Area Guard' | 'Sleep' | 'Move'
   ignoreGrant?: boolean
   neutral?: string
   slot?: number

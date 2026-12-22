@@ -9,7 +9,7 @@ import type { BotPlugin } from './local-match.js'
 import type { BotType, MapEntry } from './bridge.js'
 import type { Launch } from './records.js'
 
-export const networkVersion = 2
+export const networkVersion = 4
 export const spectatorLimit = 20
 export type SpectatorMode = 'off' | 'follow' | 'all'
 export type DefeatMode = 'team' | 'all'
@@ -72,6 +72,8 @@ export interface CreateRoom {
   slots: string[] // 'open', 'closed' or an active MOD's controller ID
   policies?: Policies
   seat: number
+  /** Original seat numbers for a server-compacted game or its save. */
+  seatIds?: number[]
   settings: Record<string, Fields>
 }
 export interface RoomSeat extends SeatSettings {
@@ -115,7 +117,19 @@ export interface ArchiveEntry {
   automatic: boolean
   players?: string[]
 }
+export interface Beacon {
+  id: number
+  owner: number
+  x: number
+  y: number
+  text: string
+}
+export type FieldMessage =
+  | { type: 'beacon'; x: number; y: number; text: string }
+  | { type: 'removeBeacon'; id: number }
+  | { type: 'taunt'; clip: number }
 export type ClientMessage =
+  | (FieldMessage & { room: string })
   | ({ type: 'hello'; version: number; user: string } & Inventory)
   | { type: 'create'; room: CreateRoom }
   | { type: 'join'; room: string; seat: number }
@@ -144,6 +158,7 @@ export type Start = {
   view: View<Row, Info>
   rate: number
   grant: ViewGrant
+  beacons?: Beacon[]
 }
 export interface Frame {
   type: 'frame'
@@ -157,6 +172,8 @@ export interface Frame {
   events: readonly Signal[]
 }
 export type ServerMessage =
+  | { type: 'beacons'; points: Beacon[] }
+  | { type: 'taunt'; player: number; clip: number }
   | ({
       type: 'welcome'
       version: number
@@ -199,5 +216,6 @@ export interface NetworkMod {
     rate: number
     controllers?: BotPlugin
     bots: string[]
+    resolvedSeats?: SeatSettings[]
   }
 }

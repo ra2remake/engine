@@ -14,19 +14,48 @@ import {
   service,
 } from './base.js'
 
-// Called only after removing the building. A crew can use the former
-// footprint, but cannot overlap an evacuee or a vehicle on its apron.
-export function survivors(w: GameWorld, site: Actor, owner: number, sold: boolean) {
+// A destroyed, crewed vehicle without passenger space makes one roll.
+// A pilot belongs to the current owner, even for captured vehicles.
+// Armed vehicles may yield a technician instead (0x707D20, 0x7381D5).
+function escapeDriver(w: GameWorld, site: Actor, owner: number) {
+  const cfg = w.rules.strategy!,
+    d = spec(w, site)
+  if (d.group !== 'vehicle' || !d.crewed || d.occupants || !cfg.crewEscape) return
+  const side = cfg.sides[house(w, owner).faction]!
+  if (!side.crew || w.random.below('crew:driver', 100) >= cfg.crewEscape) return
+  const armed = w.rules.units[site.type]!.weapons.length
+  const type =
+    armed && side.technician && w.random.below('crew:technician', 100) < 15 ? side.technician : side.crew
+  const p = position(site),
+    unit = w.rules.units[type]!
+  if (!terrainSpeed(surface(w), unit.movement, p) || occupiedCells(w, 0).has(pointKey(w, p))) return
+  const actor = emitUnit(w, owner, type, p)
+  const high = Math.max(1, Math.floor(unit.hp / 2))
+  actor.parts.health.hp = high <= 5 ? high : 5 + w.random.below('crew:health', high - 4)
+  service(actor).origin = 'survivor'
+}
+
+// Called after removing the wreck. A crew can use the former footprint,
+// but cannot overlap an evacuee or a vehicle on its apron.
+export function survivors(w: GameWorld, site: Actor, owner: number, sold: boolean, refund?: number) {
   if (!w.rules.strategy || !owner) return
   const config = w.rules.strategy,
     box = spec(w, site),
     h = house(w, owner)
-  if (!building(box) || tagged(w.rules, site.type, 'wall')) return
+  if (h.eliminated) return
+  if (!building(box)) {
+    if (!sold) escapeDriver(w, site, owner)
+    return
+  }
+  if (tagged(w.rules, site.type, 'wall')) return
   const side = config.sides[h.faction]!
   const legacy = sold && config.sellSurvivor && !side.crew
   if (!legacy && (!box.crewed || !side.crew || !side.survivorDivisor)) return
   if (sold && !config.sellSurvivor) return
-  const value = Math.floor((w.rules.units[site.type]!.cost * config.refund) / 100)
+  if (!sold && site.parts.service?.sale && w.tick >= site.parts.service.sale.start + 2) return
+  const value =
+    (sold && config.timing ? refund : undefined) ??
+    Math.floor((w.rules.units[site.type]!.cost * config.refund) / 100)
   if (!value) return
   const count = legacy ? 1 : Math.min(5, Math.max(1, Math.floor(value / side.survivorDivisor!)))
   const origin = position(site),

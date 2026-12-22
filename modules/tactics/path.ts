@@ -7,6 +7,8 @@ export { regions, staticRegions, reachable, partition, canApproach } from './con
 
 export interface Obstacles extends Iterable<number> {
   has(key: number): boolean
+  /** A doorway permits a diagonal past a blocked corner, never a stop on it. */
+  permitCorner?(key: number): boolean
 }
 
 interface Node {
@@ -75,8 +77,11 @@ export const cellKey = (width: number, p: Point) => p.y * width + p.x
 function cost(length: number, percent: number) {
   return Math.ceil((length * 100) / percent)
 }
-export function stepCost(from: Point, to: Point, percent: number) {
-  return cost(from.x === to.x || from.y === to.y ? CELL : DIAGONAL, percent)
+export function stepCost(from: Point, to: Point, percent: number, freeStride = false) {
+  // Walk and hover locomotors use terrain for route choice and
+  // passability. Clear cells still give the full stride even with
+  // Amphibious=80% for Tanya and Hover=50% for a Robot Tank.
+  return cost(from.x === to.x || from.y === to.y ? CELL : DIAGONAL, freeStride && percent ? 100 : percent)
 }
 
 // One optional reverse flood per movement grid. A closed region is only a
@@ -295,14 +300,17 @@ function isolated(
 }
 
 // If every step of the empty-board optimum is at full speed, no route
-// can beat it. Follow the same A* tie order: a diagonal leaves the least
-// remaining cost. In four directions, choose the smaller row-major key.
+// can beat it. A* prefers the diagonal on ties. A wheeled or tracked
+// vehicle can instead begin on the major axis when the destination
+// lies closer to that heading, then turn onto the final diagonal.
 function unobstructed(
   g: Grid,
   from: Point,
   to: Point,
   diagonal: boolean,
   open: (key: number) => boolean,
+  axisFirst: boolean,
+  cornerOpen = open,
 ) {
   const { straight, levels, stride } = g
   const path: Point[] = []
@@ -313,7 +321,11 @@ function unobstructed(
       dy = Math.sign(to.y - y)
     if (dx && dy) {
       if (diagonal) {
-        if (!open(k + dx) || !open(k + dy * stride)) return null
+        if (axisFirst && Math.abs(to.x - x) !== Math.abs(to.y - y)) {
+          if (Math.abs(to.x - x) > Math.abs(to.y - y)) dy = 0
+          else dx = 0
+        }
+        if (!cornerOpen(k + dx) || !cornerOpen(k + dy * stride)) return null
       } else if (dy < 0) dx = 0
       else dy = 0
     }
@@ -337,6 +349,7 @@ export function findPath(
   movement: string,
   occupied: Obstacles = new Set(),
   range = 0,
+  axisFirst = false,
 ): Point[] | null {
   const map = rules.map,
     { width } = map
@@ -380,6 +393,16 @@ export function findPath(
     return taken
   }
   const open = (k: number) => !!straight[k] && !busy(k)
+  // A flying unit can pass beside another plane without sharing its cell.
+  // Ground corner restrictions still apply to impassable terrain. Reverse
+  // reachability probes below assume both adjacent cells are unoccupied.
+  const airborne = movement === 'air' && !!rules.strategy?.timing
+  const relaxedCorners = airborne || !!occupied.permitCorner
+  const cornerOpen = airborne
+    ? (k: number) => !!straight[k]
+    : occupied.permitCorner
+      ? (k: number) => !!straight[k] && (!busy(k) || occupied.permitCorner!(scratch.cell(k)))
+      : open
   const radius = Math.floor(range / CELL)
   // Many close combatants can try the same enclosed group of firing
   // positions. A small reverse search catches those early. Long rallies
@@ -399,6 +422,7 @@ export function findPath(
   }
   const pocket = scratch.pocket
   if (
+    !relaxedCorners &&
     !range &&
     straight[start] &&
     pocket?.zone[target] === 1 &&
@@ -412,7 +436,15 @@ export function findPath(
       !to.under &&
       Number.isInteger(to.x - from.x) &&
       Number.isInteger(to.y - from.y) &&
-      unobstructed(scratch, from, to, map.diagonal, open)
+      unobstructed(
+        scratch,
+        from,
+        to,
+        map.diagonal,
+        open,
+        axisFirst,
+        occupied.permitCorner ? cornerOpen : open,
+      )
     if (path) return path
   }
   // The basic movement system supplies a small explicit set. Once
@@ -445,6 +477,20 @@ export function findPath(
         const path: Point[] = []
         for (let i = key; i !== start; i = parents[i]!)
           path.push(routePoint(width, map.height, scratch.cell(i)))
+        // A ranged approach first chooses a reachable firing cell.
+        // Respect the drive heading on an open, equally cheap route
+        // to that cell. Never replace a detour or a path over a bridge.
+        if (
+          range &&
+          axisFirst &&
+          map.diagonal &&
+          !dual &&
+          path.length > 1 &&
+          current === minimumCost(Math.abs(x - from.x), Math.abs(y - from.y), true)
+        ) {
+          const alternate = unobstructed(scratch, from, path[0]!, true, open, true)
+          if (alternate) return alternate
+        }
         return path.reverse()
       }
       expanded++
@@ -452,6 +498,7 @@ export function findPath(
       // A short reverse probe can prove a sealed dock, but a reachable
       // detour should not pay for flooding the opposite bank of a river.
       if (
+        !relaxedCorners &&
         !dual &&
         !range &&
         straight.length > probeMinCells &&
@@ -470,6 +517,7 @@ export function findPath(
       // from *all* of them. Do this only after an ordinary short path has
       // failed, without changing the heap, costs or equal-cost ordering.
       if (
+        !relaxedCorners &&
         !dual &&
         range &&
         radius <= 16 &&
@@ -499,7 +547,7 @@ export function findPath(
       // inside corner was necessarily open, but may be slow. Only drop
       // the zigzag if entering that corner costs at most the first
       // diagonal. The second straight step is strictly cheaper.
-      const delta = scratch.prune && key !== start ? key - parents[key]! : 0
+      const delta = !relaxedCorners && scratch.prune && key !== start ? key - parents[key]! : 0
       const dyIn = delta > 1 ? 1 : delta < -1 ? -1 : 0,
         dxIn = delta - dyIn * stride
       const ix = !dyIn || straight[key - dxIn]! <= diagonal[key]! ? dxIn : 0,
@@ -518,8 +566,8 @@ export function findPath(
           if (
             crossing &&
             (!map.diagonal ||
-              !open(dual ? adjacent(key, dx, plane, levels!) : key + dx) ||
-              !open(dual ? adjacent(key, dy * stride, plane, levels!) : key + dy * stride))
+              !cornerOpen(dual ? adjacent(key, dx, plane, levels!) : key + dx) ||
+              !cornerOpen(dual ? adjacent(key, dy * stride, plane, levels!) : key + dy * stride))
           )
             continue
           visited[next] = stamp

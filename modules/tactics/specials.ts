@@ -1,9 +1,13 @@
-import { displaceGroup } from './displacement.js'
+import { chronoTransferTicks, specialLightTicks } from './strategy.js'
+import { airborne, displaceGroup, freezeGroup } from './displacement.js'
+import { flyby, sendStrike } from './flyby.js'
+import { Occupation } from './occupation.js'
 import type { Economy, StrikeTeam } from './strategy.js'
 import type { Command } from '../../packages/contracts/protocol.js'
 import {
   PARACHUTE_TICKS,
   type GameWorld,
+  type Actor,
   type Point,
   allied,
   CELL,
@@ -15,6 +19,8 @@ import {
 } from './model.js'
 import {
   tagged,
+  surface,
+  ring,
   center,
   building,
   emitUnit,
@@ -22,11 +28,28 @@ import {
   gridFor,
   house,
   nearActor,
+  withinForceShield,
   service,
   spec,
 } from './base.js'
 import { detach, injure } from './combat.js'
 import { owned, point } from './production.js'
+
+// A single superweapon type has one recharge timer per house. A radar
+// and a psychic sensor both use the scan command but have distinct clocks.
+export function chargeKey(w: GameWorld, e: Actor) {
+  const d = spec(w, e)
+  return d.abilityKey ?? (d.special === 'force' ? 'force' : e.type)
+}
+export function resetCharge(w: GameWorld, e: Actor) {
+  const key = chargeKey(w, e)
+  for (const other of w.entities()) {
+    if (other.owner === e.owner && chargeKey(w, other) === key) {
+      service(other).charge = 0
+      delete service(other).announced
+    }
+  }
+}
 
 export function launch(w: GameWorld, c: Command) {
   const e = owned(w, c),
@@ -35,7 +58,13 @@ export function launch(w: GameWorld, c: Command) {
   const s = service(e),
     d = spec(w, e)
   if (!d.special || d.charge > s.charge || s.disabledUntil > w.tick) return 'NOT_READY'
-  if (d.powered && gridFor(w, e.owner).low) return 'LOW_POWER'
+  if ((d.abilityPowered ?? d.powered) && gridFor(w, e.owner).low) return 'LOW_POWER'
+  // Claim the weather controller before consuming a charge. Commands from
+  // different houses may arrive on the same tick, before any clouds form.
+  if (d.special === 'storm' && w.globals.economy!.strikes.some((s) => s.ability === 'storm'))
+    return 'STORM_BUSY'
+  if (d.special === 'control' && (w.globals.economy!.dominatorUntil ?? 0) > w.tick)
+    return 'DOMINATOR_BUSY'
   let origin = target
   if (d.special === 'teleport') {
     const { fromX: x, fromY: y } = c.payload
@@ -57,6 +86,17 @@ export function launch(w: GameWorld, c: Command) {
         return 'BAD_ORIGIN'
     }
   }
+  const recon = d.special === 'scan' && tagged(w.rules, e.type, 'recon-airfield')
+  const timing = w.rules.strategy!.timing
+  if (timing?.flightLevel && timing.paradropRadius && (d.special === 'airdrop' || recon)) {
+    const start = approach(w, target).start
+    if (!flyby(w, e.owner, target, start, recon ? undefined : d.dropCount, d.dropType))
+      return 'INVALID_TARGET'
+    resetCharge(w, e)
+    w.emit('ability:launched', { owner: e.owner, ability: d.special, at: w.tick, amount: 0, ...target })
+    if (recon) w.emit('ability:activated', { owner: e.owner, ability: d.special, ...target })
+    return null
+  }
   const flight = d.special === 'airdrop' ? approach(w, target) : undefined
   const at =
     w.tick +
@@ -65,28 +105,23 @@ export function launch(w: GameWorld, c: Command) {
       storm: w.rules.strategy!.stormDelay,
       shield: 0,
       force: 0,
-      teleport: 0,
+      teleport: chronoTransferTicks,
       scan: 0,
-      mutate: 10,
+      mutate: d.payload ? 0 : 10,
       airdrop: Math.ceil(
         (Math.max(240, flight ? ((flight.steps + 4) * 80) / 3 : 240) * 100) /
           (w.rules.strategy!.airdropSpeedPercent ?? 100),
       ),
-      control: 45,
+      control: w.rules.strategy!.controlDelay ?? 45,
     }[d.special]
   if (d.special === 'scan' && tagged(w.rules, e.type, 'recon-airfield')) {
     if (!sendPlane(w, e.owner, target, d.range)) return 'INVALID_TARGET'
-    s.charge = 0
+    resetCharge(w, e)
     w.emit('ability:launched', { owner: e.owner, ability: 'scan', at, amount: 0, ...target })
     w.emit('ability:activated', { owner: e.owner, ability: 'scan', ...target })
     return null
   }
-  s.charge = 0
-  delete s.announced
-  if (d.special === 'force') {
-    for (const other of w.entities())
-      if (other.owner === e.owner && spec(w, other).special === 'force') service(other).charge = 0
-  }
+  resetCharge(w, e)
   if (d.special === 'strike')
     w.emit('ability:takeoff', {
       owner: e.owner,
@@ -94,7 +129,10 @@ export function launch(w: GameWorld, c: Command) {
       amount: at - w.tick,
       ...center(w.rules, e),
     })
+  if (d.special === 'control') w.globals.economy!.dominatorUntil = w.tick + specialLightTicks(at - w.tick)
+  const travelers = d.special === 'teleport' ? freezeGroup(w, origin, d.range, at + 1) : undefined
   w.globals.economy!.strikes.push({
+    ...(travelers ? { travelers } : {}),
     at,
     owner: e.owner,
     ability: d.special,
@@ -105,6 +143,10 @@ export function launch(w: GameWorld, c: Command) {
     range: d.range,
     dropCount: d.dropCount,
   })
+  if (travelers) {
+    w.emit('ability:origin', { owner: e.owner, ability: d.special, ...origin })
+    w.emit('ability:activated', { owner: e.owner, ability: d.special, ...target })
+  }
   w.emit('ability:launched', {
     owner: e.owner,
     ability: d.special,
@@ -133,7 +175,11 @@ type Strike = Economy['strikes'][number]
 // bridge damage and radiation. The notification itself is public.
 function detonate(w: GameWorld, strike: Strike, at: Point) {
   const { ability, source, owner, payload } = strike
-  if (!payload || !(ability === 'strike' || ability === 'control' || ability === 'storm')) return
+  if (
+    !payload ||
+    !(ability === 'strike' || ability === 'control' || ability === 'storm' || ability === 'mutate')
+  )
+    return
   w.globals.shots.push({
     x: at.x,
     y: at.y,
@@ -162,18 +208,29 @@ function weather(w: GameWorld, event: Strike) {
       y: p.y,
     })
   }
-  if (elapsed < cfg.stormDuration) {
-    if (elapsed % cfg.stormHit === 0) spawn(origin)
+  // The two timers run against the global frame counter. Deferring a
+  // storm changes which cycle it enters (0x53A944), not the cycle itself.
+  const clock = cfg.timing ? w.tick : elapsed
+  const active = (age: number) => (cfg.timing ? age <= cfg.stormDuration : age < cfg.stormDuration)
+  if (active(elapsed)) {
+    if (clock % cfg.stormHit === 0) spawn(origin)
     const r = cfg.stormRadius
-    if (r && elapsed % cfg.stormScatter === 0) {
+    if (r && clock % cfg.stormScatter === 0) {
       // Bounded, deterministic attempts. Dense cloud cover can suppress a
       // scattered hit, but never a scheduled hit at the selected target.
-      for (let i = 0; i < 24; i++) {
+      // Each axis is sampled independently. The game tries three
+      // locations and uses Manhattan separation against living clouds.
+      for (let i = 0; i < (cfg.timing ? 3 : 24); i++) {
         const x = origin.x + w.random.below('weather:x', r * 2 + 1) - r
         const y = origin.y + w.random.below('weather:y', r * 2 + 1) - r
         const place = { x, y }
-        if (!inside(w.rules.map, place) || distanceSquared(origin, place) > (r * CELL) ** 2) continue
-        if (clouds.some((c) => distanceSquared(place, c) < (cfg.stormSeparation * CELL) ** 2)) continue
+        if (!inside(w.rules.map, place)) continue
+        if (cfg.timing) {
+          if (clouds.some((c) => Math.abs(x - c.x) + Math.abs(y - c.y) < cfg.stormSeparation)) continue
+        } else {
+          if (distanceSquared(origin, place) > (r * CELL) ** 2) continue
+          if (clouds.some((c) => distanceSquared(place, c) < (cfg.stormSeparation * CELL) ** 2)) continue
+        }
         spawn(place)
         break
       }
@@ -181,7 +238,7 @@ function weather(w: GameWorld, event: Strike) {
   }
   for (const cloud of clouds) if (cloud.at === w.tick) detonate(w, event, cloud)
   event.clouds = clouds.filter((c) => c.at + cfg.stormWindup > w.tick)
-  return elapsed + 1 < cfg.stormDuration || event.clouds.some((c) => c.at > w.tick)
+  return active(elapsed + 1) || event.clouds.some((c) => c.at > w.tick)
 }
 // A flight crosses the target on one of eight map axes. Stay on legal cells
 // for collision/vision, extending the approach visually beyond that boundary.
@@ -245,6 +302,12 @@ export function strikeFlight(
 ) {
   const type = team.aircraft!
   const speed = w.rules.units[type]!.speed
+  if (w.rules.strategy!.timing?.flightLevel && w.rules.strategy!.products[type]?.flightTurnRate) {
+    const spotter = w.get(caller),
+      marked = w.get(victim)
+    if (spotter && marked) sendStrike(w, spotter, type, count, marked, approach(w, target).start)
+    return
+  }
   const { start, exit, steps, heading } = approach(w, target)
   const distance = steps * 2 + Math.abs(exit.x - target.x) + Math.abs(exit.y - target.y) + 12
   const until = w.tick + Math.ceil((distance * CELL * 2) / speed) + 45 + count * team.spacing
@@ -265,13 +328,27 @@ export function strikeFlight(
 
 function overflights(w: GameWorld) {
   for (const e of w.entities()) {
-    const flight = service(e).sortie
+    const s = service(e),
+      d = s.designation
+    // 0x41dced. Start the recharge only when the last live member has
+    // left the map or been shot down. A wreck has already left the team.
+    if (
+      d &&
+      d.finished === undefined &&
+      ![...w.entities()].some((a) => a.parts.service?.sortie?.caller === e.id)
+    )
+      d.finished = w.tick
+    const flight = s.sortie
     if (!flight) continue
     const at = position(e)
-    if (flight.until <= w.tick || (flight.returning && distanceSquared(at, flight.exit) <= CELL ** 2)) {
+    if (
+      flight.until <= w.tick ||
+      (!flight.course && flight.returning && distanceSquared(at, flight.exit) <= CELL ** 2)
+    ) {
       w.remove(e.id)
       continue
     }
+    if (flight.course) continue
     if (flight.caller) {
       if (!flight.returning && (e.parts.order.kind !== 'attack' || !service(e).ammo))
         flight.returning = true
@@ -292,9 +369,36 @@ function overflights(w: GameWorld) {
     }
   }
 }
+// GENDEATH has MakeInfantry=0. The new unit belongs to the firing
+// house and only enters play at the end of the animation (0x424934).
+function emerge(w: GameWorld, economy: Economy) {
+  if (!economy.mutations) return
+  let cells: Occupation | undefined
+  const type = Object.keys(w.rules.units).find((id) => tagged(w.rules, id, 'mutant'))
+  economy.mutations = economy.mutations.filter((m) => {
+    if (m.at > w.tick) return true
+    if (!type) return false
+    cells ??= new Occupation(w)
+    const point = { x: m.x, y: m.y, ...(m.under ? { under: true as const } : {}) }
+    for (const p of [point, ...ring(point)]) {
+      if (!terrainSpeed(surface(w), w.rules.units[type]!.movement, p)) continue
+      const slot = cells.spawnSlot(p, m.owner, m.subcell)
+      if (!slot) continue
+      const actor = emitUnit(w, m.owner, type, p)
+      service(actor).subcell = slot
+      cells.put(actor, p)
+      break
+    }
+    return false
+  })
+  if (!economy.mutations.length) delete economy.mutations
+}
+
 export function specials(w: GameWorld) {
   overflights(w)
   const economy = w.globals.economy!
+  if (economy.dominatorUntil && economy.dominatorUntil <= w.tick) delete economy.dominatorUntil
+  emerge(w, economy)
   if (economy.flashes) {
     economy.flashes = economy.flashes.filter((f) => f.until > w.tick)
     if (!economy.flashes.length) delete economy.flashes
@@ -307,14 +411,15 @@ export function specials(w: GameWorld) {
       continue
     }
     const { ability, source, range, owner, target, origin } = strike
-    if (strike.at === w.tick) w.emit('ability:activated', { owner, ability, ...target })
+    if (strike.at === w.tick && !strike.travelers)
+      w.emit('ability:activated', { owner, ability, ...target })
     if (strike.payload && ability === 'storm') {
       if (weather(w, strike)) economy.strikes[keep++] = strike
       continue
     }
-    if (strike.payload && (ability === 'control' || ability === 'strike')) {
+    if (strike.payload && (ability === 'control' || ability === 'strike' || ability === 'mutate')) {
       detonate(w, strike, target)
-      if (ability === 'strike') continue
+      if (ability !== 'control') continue
     }
     if (ability === 'airdrop' || ability === 'scan') {
       if (ability === 'airdrop') airdrop(w, owner, target, strike.dropCount)
@@ -323,8 +428,7 @@ export function specials(w: GameWorld) {
       continue
     }
     if (ability === 'teleport') {
-      w.emit('ability:origin', { owner, ability, ...origin })
-      displaceGroup(w, origin, target, range, source)
+      displaceGroup(w, origin, target, source, strike.travelers ?? freezeGroup(w, origin, range, w.tick))
       w.emit('ability:impact', { owner, ability, ...target })
       continue
     }
@@ -341,9 +445,11 @@ export function specials(w: GameWorld) {
       const distance = distanceSquared(origin, p0)
       const square = ability === 'control' || ability === 'shield'
       if (
-        square
-          ? Math.max(Math.abs(p0.x - origin.x), Math.abs(p0.y - origin.y)) > range
-          : distance > (range * CELL) ** 2
+        ability === 'force' && w.rules.strategy!.timing
+          ? !withinForceShield(w.rules, origin, position(actor), d, range)
+          : square
+            ? Math.max(Math.abs(p0.x - origin.x), Math.abs(p0.y - origin.y)) > range
+            : distance > (range * CELL) ** 2
       )
         continue
       if (ability === 'force') {
@@ -356,7 +462,9 @@ export function specials(w: GameWorld) {
           s.forceShield = true
         }
       } else if (ability === 'shield') {
-        if (d.group === 'infantry') injure(w, actor, actor.parts.health.hp, source)
+        if (w.rules.strategy!.timing && airborne(w, actor)) continue
+        if (d.group === 'infantry' || tagged(w.rules, actor.type, 'organic'))
+          injure(w, actor, actor.parts.health.hp, source, true, undefined, undefined, false, true)
         else if (s.shieldUntil < w.tick + w.rules.strategy!.shieldDuration) {
           s.shieldUntil = w.tick + w.rules.strategy!.shieldDuration
           delete s.forceShield
@@ -374,6 +482,7 @@ export function specials(w: GameWorld) {
         w.remove(actor.id)
         if (type && terrainSpeed(w.rules, w.rules.units[type]!.movement, at)) emitUnit(w, owner, type, at)
       } else if (ability === 'control' && !building(d)) {
+        if (w.rules.strategy!.timing && (airborne(w, actor) || d.jumpjet?.balloon)) continue
         if (
           allied(w.rules, owner, actor.owner) ||
           !actor.owner ||

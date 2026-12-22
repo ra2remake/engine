@@ -1,3 +1,5 @@
+import { mayCollect, money, placeCrate, unspecified } from './crates.js'
+import { earnExperience } from './veterancy.js'
 import { transferBuilding } from './ownership.js'
 import { radiationSite } from './radiation.js'
 import { integer, check, identifier } from '../../packages/contracts/data.js'
@@ -19,19 +21,17 @@ import {
 } from './base.js'
 import { blast } from './effects.js'
 
+// Native PowerupType order differs from the public field:crate IDs.
+const nativeRewards = [3, 7, 2, 13, 15, 17, 18, 14, 4, 0, 5, 1, 16, 8, 6, 9, 10, 11, 12]
 function reward(w: GameWorld) {
   const weights = w.rules.strategy!.crateWeights
   const total = weights.reduce((sum, w) => w + sum, 0)
   if (!total) return 3
   let n = w.random.below('crates:contents', total)
-  for (let i = 0; i < weights.length; i++) if ((n -= weights[i]!) < 0) return i
+  if (w.rules.strategy!.timing) {
+    for (const i of nativeRewards) if ((n -= weights[i] ?? 0) < 0) return i
+  } else for (let i = 0; i < weights.length; i++) if ((n -= weights[i]!) < 0) return i
   return 3
-}
-function spawn(w: GameWorld, at: Point, type: number) {
-  const crates = w.globals.economy!.crates,
-    k = pointKey(w, at)
-  if (crates[k] || Object.keys(crates).length >= 255) return
-  crates[k] = { ...at, reward: type }
 }
 const labels = [
   'armor',
@@ -54,19 +54,31 @@ const labels = [
   'napalm',
   'squad',
 ]
-function collect(w: GameWorld, e: Actor, type: number) {
+function collect(w: GameWorld, e: Actor, type: number, p: Point, rolled: boolean) {
   const rules = w.rules.strategy!,
-    p = position(e),
     h = house(w, e.owner)
+  let recipient = e.owner
   let amount = 0
   const credit = () => {
     amount = rules.crateMoney
-    h.credits += amount
-    h.passiveIncome += amount
+    if (rules.timing) {
+      // A named campaign money box pays SoloCrateMoney. A normal
+      // money roll draws the configured base through base + 900.
+      if (w.rules.map.match!.soloCrates) recipient = w.state.players[0]!
+      amount =
+        w.rules.map.match!.soloCrates && type === money && !rolled && (rules.soloCrateMoney ?? 5000) > 0
+          ? (rules.soloCrateMoney ?? 5000)
+          : amount + w.random.below('crates:money', 901)
+    }
+    const account = house(w, recipient)
+    account.credits += amount
+    account.passiveIncome += amount
   }
   const nearby = [...w.entities()].filter(
     (a) =>
-      a.owner === e.owner && !building(spec(w, a)) && distanceSquared(position(a), p) <= (3 * CELL) ** 2,
+      a.owner === e.owner &&
+      !building(spec(w, a)) &&
+      distanceSquared(position(a), p) <= (rules.crateRadius ?? 3 * CELL) ** 2,
   )
   const eco = w.globals.economy!
   function add(type: string) {
@@ -76,10 +88,10 @@ function collect(w: GameWorld, e: Actor, type: number) {
   }
   switch (type) {
     case 0:
-      for (const a of nearby) service(a).armorBoost = 150
+      for (const a of nearby) service(a).armorBoost = rules.crateArmor ?? 150
       break
     case 1:
-      for (const a of nearby) service(a).attackBoost = 200
+      for (const a of nearby) service(a).attackBoost = rules.crateFirepower ?? 200
       break
     case 2:
       for (const a of w.entities()) if (a.owner === e.owner) a.parts.health.hp = w.rules.units[a.type]!.hp
@@ -91,13 +103,13 @@ function collect(w: GameWorld, e: Actor, type: number) {
       h.revealUntil = w.tick + 900
       break
     case 5:
-      for (const a of nearby) service(a).speedBoost = 120
+      for (const a of nearby) service(a).speedBoost = rules.crateSpeed ?? 120
       break
     case 6:
       for (const a of nearby) {
         if (!rules.products[a.type]!.trainable) continue
         const one = w.rules.units[a.type]!.cost * rules.veteranRatio
-        service(a).xp = Math.min(one * 2, service(a).xp + one)
+        earnExperience(w.rules, a.type, service(a), one)
       }
       break
     case 7: {
@@ -153,40 +165,81 @@ function collect(w: GameWorld, e: Actor, type: number) {
       blast(w, p, type === 16 ? 5 : 2, type === 16 ? 1000 : 500, e.id)
       break
   }
-  w.emit('crate:collected', { owner: e.owner, unit: labels[type]!, amount, ...p })
+  w.emit('crate:collected', { owner: recipient, unit: labels[type]!, amount, ...p })
 }
-export function supplies(w: GameWorld) {
+function scatter(w: GameWorld, count: number) {
+  if (!count) return
   const eco = w.globals.economy!,
     map = w.rules.map
-  if (
-    map.match!.crates &&
-    w.tick % Math.max(1, Math.round(w.rules.strategy!.crateDelay / (map.match!.crateRate ?? 1))) === 0 &&
-    Object.keys(eco.crates).length < w.state.players.length * 2
-  ) {
-    const busy = occupiedCells(w)
+  const busy = occupiedCells(w)
+  for (let j = 0; j < count; j++) {
     for (let i = 0; i < 512; i++) {
       const at = { x: w.random.below('crates:x', map.width), y: w.random.below('crates:y', map.height) }
       const k = pointKey(w, at)
       if (!terrainSpeed(w.rules, 'fertile', at) || busy.has(k) || eco.deposits[k] || eco.crates[k])
         continue
-      spawn(w, at, reward(w))
+      placeCrate(w, at, w.rules.strategy!.timing ? unspecified : reward(w), true)
       break
     }
   }
+}
+
+export function supplies(w: GameWorld) {
+  const eco = w.globals.economy!,
+    match = w.rules.map.match!,
+    cfg = w.rules.strategy!
+  if (!cfg.timing) {
+    if (
+      match.crates &&
+      w.tick % Math.max(1, Math.round(cfg.crateDelay / (match.crateRate ?? 1))) === 0 &&
+      Object.keys(eco.crates).length < w.state.players.length * 2
+    )
+      scatter(w, 1)
+    collectSupplies(w)
+    return
+  }
+  if (!match.crates || match.soloCrates) return
+  // 0x686965 clamps the number of human participants once at startup.
+  if (!w.tick)
+    scatter(w, Math.min(cfg.crateLimit ?? 255, Math.max(match.cratePlayers ?? 1, cfg.crateMinimum ?? 1)))
+  let expired = 0
+  for (const [key, c] of Object.entries(eco.crates))
+    if (c.expires !== undefined && w.tick >= c.expires) {
+      delete eco.crates[Number(key)]
+      expired++
+    }
+  // 0x56BC37 and 0x481DB3 replace expired and collected boxes immediately.
+  scatter(w, expired)
+}
+
+export function collectSupplies(w: GameWorld) {
+  const eco = w.globals.economy!
   if (!Object.keys(eco.crates).length) return
   for (const e of w.entities()) {
     if (
       !e.owner ||
+      !mayCollect(w, e.owner) ||
       e.parts.service?.lift ||
       building(spec(w, e)) ||
       w.rules.units[e.type]!.movement === 'air'
     )
       continue
-    const k = pointKey(w, position(e)),
-      crate = eco.crates[k]
+    let k = pointKey(w, position(e))
+    if (!eco.crates[k] && w.rules.strategy!.timing) {
+      // A drive track crosses the previous center and reserves the next
+      // square during one update (the pickup precedes physical entry).
+      const step = e.parts.motor.next
+      const s = service(e)
+      if (step && !step.under) k = pointKey(w, step)
+      else if (s.driveCarry !== undefined && s.driveCarry >= 0 && s.route.length) k = s.route[0]!
+    }
+    const crate = eco.crates[k]
     if (!crate) continue
     delete eco.crates[k]
-    collect(w, e, crate.reward)
+    if (w.rules.strategy!.timing && w.rules.map.match!.crates && !w.rules.map.match!.soloCrates)
+      scatter(w, 1)
+    const rolled = crate.reward === unspecified
+    collect(w, e, rolled ? reward(w) : crate.reward, { x: crate.x, y: crate.y }, rolled)
   }
 }
 
@@ -285,7 +338,7 @@ export const environment: TacticsExtension = {
         y: integer(d.y, 'y', 0, map.height - 1),
         reward: integer(d.reward, 'reward', 0, 18),
       }),
-      run: (w, d) => spawn(w, { x: Number(d.x), y: Number(d.y) }, Number(d.reward)),
+      run: (w, d) => placeCrate(w, { x: Number(d.x), y: Number(d.y) }, Number(d.reward)),
     },
     'field:hazard': {
       parse(d, { map }) {

@@ -1,5 +1,5 @@
 import type { GameWorld, Tactics, Point, ReadActor, ReadRules } from './model.js'
-import { allied } from './model.js'
+import { allied, sightOf } from './model.js'
 import { center } from './base.js'
 
 import type { System } from '../../packages/simulation/world.js'
@@ -98,7 +98,7 @@ export class SightMask {
     const count = sources?.length ?? entities.length
     for (let i = 0; i < count; i++) {
       const e = entities[sources ? sources[i]! : i]!
-      if (e.parts.missile) continue
+      if (e.parts.missile || e.parts.service?.mineRestUntil !== undefined) continue
       if (!allied(this.rules, player, e.owner)) {
         // A public launcher discloses its foundation and perimeter, never its
         // owner's sight circle. The same mask drives exploration and gaps.
@@ -107,7 +107,7 @@ export class SightMask {
         continue
       }
       const p = center(this.rules, e)
-      circles.push(p.x, p.y, this.rules.units[e.type]!.sight)
+      circles.push(p.x, p.y, sightOf(this.rules, e))
     }
     for (const { target, range } of scans) circles.push(target.x, target.y, range)
     if ((!collectKeys || this.#ordered) && circles.length === this.#circles.length) {

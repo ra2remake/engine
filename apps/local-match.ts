@@ -32,7 +32,7 @@ export interface BotPlugin {
   }
 }
 export interface Options {
-  /** Human seats are explicitly marked 'manual' on a dedicated host. */
+  /** The first manual strategy is the local player. Dedicated hosts can have several. */
   multiplayer?: boolean
   controllers?: BotPlugin
   file?: Archive
@@ -64,7 +64,8 @@ export function localMatch(
   if (save) check(save.revision === botRevision, 'BOT_VERSION_INCOMPATIBLE')
   const strategies = players.map((_, i) => data?.bots[i] ?? options.strategies?.[i] ?? defaultStrategy)
   const network = options.multiplayer === true
-  let auto = network ? false : (data?.auto ?? automatic)
+  const humanIndex = Math.max(0, strategies.indexOf('manual'))
+  const auto = network ? false : (data?.auto ?? automatic)
   const first = data?.snapshot.state.nextTick ?? 0
   const replayAt = (at: Snapshot) => world.playback(at, file!.source!)
   let match = film
@@ -87,7 +88,7 @@ export function localMatch(
   const bots = !createBot
     ? []
     : seats.map((seat, i) => {
-        if (network && strategies[i] === 'manual') return undefined
+        if (strategies[i] === 'manual' && (network || (!auto && i === humanIndex))) return undefined
         const port = { input: seat.input, output: { query: seat.output.query } }
         const bot = createBot(strategies[i]!, port, terrain)
         integer(bot.cadence, 'bot cadence', 1)
@@ -137,7 +138,7 @@ export function localMatch(
       if (film) stop = Math.min(stop, reference[cursor]!.tick)
       else {
         for (let i = 0; i < bots.length; i++) {
-          if (!network && !i && !auto) continue
+          if (!network && i === humanIndex && !auto) continue
           const bot = bots[i]
           if (!bot) continue
           if (tick % bot.cadence === 0) bot.step(tick)
@@ -173,13 +174,8 @@ export function localMatch(
         !!film ||
         (network
           ? strategies[players.indexOf(player)] !== 'manual'
-          : !!createBot && (player !== players[0] || auto))
+          : !!createBot && (player !== players[humanIndex] || auto))
       )
-    },
-    takeOver(player: number, enabled: boolean) {
-      if (network || !createBot || film || player !== players[0] || match.ended) return false
-      auto = enabled
-      return true
     },
     overview() {
       return (allVision ??= match.observe('overview', players[0]!, ['state', 'events'], true))
@@ -197,7 +193,7 @@ export function localMatch(
         match.ended ||
         (network
           ? strategies[players.indexOf(player)] !== 'manual'
-          : auto || (createBot && player !== players[0]))
+          : auto || (createBot && player !== players[humanIndex]))
       )
         return false
       seat.input.submit(intent)

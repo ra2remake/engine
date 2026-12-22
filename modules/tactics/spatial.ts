@@ -1,5 +1,5 @@
 import type { Actor, ReadActor, ReadRules, Point } from './model.js'
-import { position } from './model.js'
+import { position, sightOf } from './model.js'
 
 interface WindowResult<A> {
   left: number
@@ -36,6 +36,9 @@ export class Vicinity<A extends ReadActor = Actor> {
   #left = 0
   #up = 0
   #sight = 1
+  // Simultaneous flights can reserve different cells yet have identical
+  // subcell coordinates. Keep a stable list for blast checks in 3D.
+  readonly airUnits: A[] = []
   readonly launchers: A[] = []
   readonly satellites: A[] = []
   readonly screens: A[] = []
@@ -54,15 +57,21 @@ export class Vicinity<A extends ReadActor = Actor> {
         d = {
           width: product.width,
           height: product.height,
-          sight: Math.max(unit.sight, product.sensors),
+          sight: Math.max(unit.sight, product.sensors, product.detectDisguiseRange ?? 0),
           launcher: unit.tags.includes('superweapon'),
           satellite: unit.tags.includes('satellite'),
           screen: !!product.gapRadius,
         }
         types.set(e.type, d)
       }
+      if (
+        rules.units[e.type]!.movement === 'air' ||
+        e.parts.service?.lift ||
+        e.parts.service?.droppingUntil
+      )
+        this.airUnits.push(e)
       if (e.owner) {
-        this.#sight = Math.max(this.#sight, d.sight)
+        this.#sight = Math.max(this.#sight, d.sight, e.parts.service?.bunker ? sightOf(rules, e) : 0)
         if (d.launcher) this.launchers.push(e)
         if (d.satellite) this.satellites.push(e)
         if (d.screen) this.screens.push(e)
