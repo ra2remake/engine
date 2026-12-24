@@ -61,6 +61,7 @@ export class World<S extends Schema> {
   readonly events: SimEvent[] = []
   readonly #byId = new Map<number, Entity<S>>()
   #dirty = false
+  #roster: readonly Entity<S>[] | undefined
   constructor(
     readonly state: WorldState<S>,
     readonly rules: DeepReadonly<S['rules']>,
@@ -85,6 +86,19 @@ export class World<S extends Schema> {
   get(id: number) {
     return this.#byId.get(id)
   }
+  // Stable membership in entity order for scans which cannot spawn or
+  // remove. Components remain live. A membership change starts a new list
+  // without changing an earlier scan (e.g. a spatial index).
+  roster(): readonly Entity<S>[] {
+    return (this.#roster ??= this.#dirty
+      ? this.state.entities.filter((e) => this.#byId.has(e.id))
+      : this.state.entities.slice())
+  }
+  // During a roster scan one actor may remove another. The caller takes
+  // each member from this roster, so only recheck it after a change.
+  remains(roster: readonly Entity<S>[], member: Entity<S>): boolean {
+    return this.#roster === roster || this.#byId.get(member.id) === member
+  }
   // Each invocation sees fixed membership. Entities removed while iterating are
   // skipped and entities spawned by a callback join the next query.
   *entities(): IterableIterator<Entity<S>> {
@@ -106,10 +120,12 @@ export class World<S extends Schema> {
     }
     this.state.entities.push(e)
     this.#byId.set(e.id, e)
+    this.#roster = undefined
     return e
   }
   remove(id: number): boolean {
     const removed = this.#byId.delete(id)
+    if (removed) this.#roster = undefined
     this.#dirty ||= removed
     return removed
   }

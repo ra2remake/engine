@@ -4,8 +4,39 @@ import { center } from './base.js'
 
 import type { System } from '../../packages/simulation/world.js'
 
+// Simulation memory is modified only by explore(). A detached snapshot
+// lacks this token and is always compared by value.
+const charts = new WeakMap<readonly number[], { revision: object; tick: number; direct: SightMask }>()
+// Only a current simulation-owned exploration buffer certifies the direct
+// sight used to populate it. Restored and arbitrary snapshots fall back to
+// recomputing circles until the first committed exploration pass.
+export function directSight(words: readonly number[], tick: number): Pick<SightMask, 'has'> | undefined {
+  const current = charts.get(words)
+  return current?.tick === tick ? current.direct : undefined
+}
+
 export function exploredCell(words: readonly number[] | undefined, key: number) {
   return !!(words && words[key >>> 5]! & (1 << (key & 31)))
+}
+
+// A foundation row may straddle a word boundary. Test its packed bits
+// together, including spans wider than a word on custom maps.
+export function exploredArea(
+  words: readonly number[],
+  key: number,
+  stride: number,
+  width: number,
+  height: number,
+) {
+  for (let y = 0; y < height; y++, key += stride) {
+    for (let start = key, end = key + width; start < end; ) {
+      const count = Math.min(end - start, 32 - (start & 31))
+      const mask = (0xffffffff >>> (32 - count)) << (start & 31)
+      if (words[start >>> 5]! & mask) return true
+      start += count
+    }
+  }
+  return false
 }
 
 function orderedCells(words: Uint32Array | readonly number[]) {
@@ -49,6 +80,8 @@ export function sightSources(
   }
   return byPlayer
 }
+
+type SurveyMask = { words: readonly number[]; cells: number[] }
 
 // Only geometry is cached. Occupants, cloaking, deposits and satellite
 // jamming are tested against the current state on every observation.
@@ -142,18 +175,56 @@ export class SightMask {
     return true
   }
   remember(words: number[]) {
-    for (let i = 0; i < words.length; i++) words[i] = (words[i]! | this.#cells[i]!) >>> 0
+    let changed = false
+    for (let i = 0; i < words.length; i++) {
+      const bits = this.#cells[i]!
+      if (!bits) continue
+      const known = words[i]!
+      const next = (known | bits) >>> 0
+      if (next !== known) {
+        words[i] = next
+        changed = true
+      }
+    }
+    return changed
   }
   // Snapshot data can be reallocated on every tick. Compare the words,
   // never array identity, and keep earlier published lists immutable.
-  #last: number[] = []
-  #history: number[] = []
-  history(words: readonly number[], blind: ReadonlySet<number>) {
-    if (words.length !== this.#last.length || words.some((bits, i) => bits !== this.#last[i])) {
-      this.#last = words.slice()
-      this.#history = orderedCells(words)
+  #matching = new WeakSet<object>()
+  #history: SurveyMask = { words: [], cells: [] }
+  #blocked: readonly number[] = []
+  #filtered: SurveyMask = { words: [], cells: [] }
+  history(words: readonly number[], blind: ReadonlySet<number>, cells?: readonly number[]) {
+    return this.exploration(words, blind, cells).cells
+  }
+  exploration(words: readonly number[], blind: ReadonlySet<number>, cells?: readonly number[]) {
+    const revision = charts.get(words)?.revision
+    if (!revision || !this.#matching.has(revision)) {
+      const last = this.#history.words
+      if (words.length !== last.length || words.some((bits, i) => bits !== last[i])) {
+        this.#history = { words: words.slice(), cells: orderedCells(words) }
+        this.#blocked = []
+        this.#matching = new WeakSet<object>()
+      }
+      if (revision) this.#matching.add(revision)
     }
-    return blind.size ? this.#history.filter((k) => !blind.has(k)) : this.#history
+    if (!blind.size) return this.#history
+    // A stationary jammer can hide the same cells for thousands of frames.
+    if (
+      this.#blocked !== cells &&
+      (this.#blocked.length !== blind.size || !this.#blocked.every((k) => blind.has(k)))
+    ) {
+      this.#blocked = cells ?? [...blind]
+      // Clear jammed bits on a private copy before expanding the list.
+      // Never write to the simulation's memory or an earlier projection.
+      const filtered = this.#history.words.slice()
+      for (const key of blind) {
+        const index = key >>> 5
+        if (index < filtered.length) filtered[index] = filtered[index]! & ~(1 << (key & 31))
+      }
+      this.#filtered = { words: filtered, cells: orderedCells(filtered) }
+    }
+    return this.#filtered
   }
   #compact(circles: readonly number[]) {
     for (let i = 2; i < circles.length; i += 3) if (circles[i]! > 20) return false
@@ -226,14 +297,15 @@ export function explore(w: GameWorld, tick: number) {
   const memory = (economy.exploration ??= {})
   let masks = surveys.get(w)
   if (!masks) surveys.set(w, (masks = new Map()))
-  const actors = [...w.entities()]
+  const actors = w.roster()
   const sources = sightSources(w.rules, w.state.players, actors)
   const updated = new Map<number, boolean>()
   for (const id of w.state.players) {
     if (map.match.explored && !economy.houses[id]!.shroudedAt) continue
     const fresh = !memory[id]
     const words = (memory[id] ??= Array<number>(Math.ceil((map.width * map.height) / 32)).fill(0))
-    if (economy.houses[id]!.shroudedAt === tick) words.fill(0)
+    const erased = economy.houses[id]!.shroudedAt === tick
+    if (erased) words.fill(0)
     // Allies share only today's direct sight. The remembered words
     // belong to each player and may have been erased independently.
     const group = w.state.players.find((p) => allied(w.rules, id, p))!
@@ -243,7 +315,13 @@ export function explore(w: GameWorld, tick: number) {
       const scans = economy.scans.filter((scan) => scan.until >= tick && allied(w.rules, id, scan.owner))
       updated.set(group, mask.refresh(id, actors, scans, false, sources?.get(id)))
     }
-    if (fresh || updated.get(group) || economy.houses[id]!.shroudedAt === tick) mask.remember(words)
+    const current = charts.get(words)
+    const changed = (fresh || updated.get(group) || erased) && mask.remember(words)
+    if (!current || changed || erased) charts.set(words, { revision: {}, tick, direct: mask })
+    else {
+      current.tick = tick
+      current.direct = mask
+    }
   }
 }
 

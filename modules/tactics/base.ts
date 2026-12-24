@@ -1,3 +1,4 @@
+import { CellMask } from './cell-mask.js'
 import { stageDelay, stagePayment } from './timing.js'
 import { emptyPost, infantryPost, escapePost } from './garrison.js'
 import { parachuteHeight } from './parachute.js'
@@ -28,6 +29,65 @@ export const spec = (w: GameWorld, e: ReadActor) => w.rules.strategy!.products[e
 export const service = (e: Actor) => e.parts.service!
 export const house = (w: GameWorld, id: number) => w.globals.economy!.houses[id]!
 export const pointKey = (w: GameWorld, p: Point) => cellKey(w.rules.map.width, p)
+
+// Type membership is stable up to the next spawn or removal. A transform
+// replaces the actor. Keep order, and recheck ownership and live component
+// state in each phase (a captured airfield can change sides mid-tick).
+type Facilities = {
+  air: Actor[]
+  abilities: Actor[]
+  refineries: Actor[]
+  combatPower: Actor[]
+  foundations: Actor[]
+  screens: Actor[]
+}
+export function hasFoundation(w: GameWorld, e: Actor, d = spec(w, e)) {
+  return (
+    d.group !== 'infantry' &&
+    d.group !== 'vehicle' &&
+    d.group !== 'naval' &&
+    w.rules.units[e.type]!.movement !== 'air'
+  )
+}
+const facilitiesByRoster = new WeakMap<readonly Actor[], Facilities>()
+export function facilities(w: GameWorld) {
+  const roster = w.roster()
+  const cached = facilitiesByRoster.get(roster)
+  if (cached) return cached
+  const sites: Facilities = {
+    air: [],
+    abilities: [],
+    refineries: [],
+    combatPower: [],
+    foundations: [],
+    screens: [],
+  }
+  for (const e of roster) {
+    const d = spec(w, e)
+    if (hasFoundation(w, e, d)) sites.foundations.push(e)
+    if (d.gapRadius) sites.screens.push(e)
+    if (d.special || d.abilityKey) sites.abilities.push(e)
+    if (d.producers.includes('aircraft') || tagged(w.rules, e.type, 'airport-bound')) sites.air.push(e)
+    if (building(d) && !d.worker && tagged(w.rules, e.type, 'refinery')) sites.refineries.push(e)
+    // Targeting and combat query only power balance, sonar, satellite
+    // and robot control. A captured lab can change its grant mid-tick.
+    if (
+      d.power ||
+      d.extraPower ||
+      d.psychicDetectionRadius ||
+      d.grants.length ||
+      e.parts.service?.grant ||
+      e.type === 'satellite' ||
+      e.type === 'robot-control' ||
+      d.provides.includes('satellite') ||
+      d.provides.includes('robot-control')
+    )
+      sites.combatPower.push(e)
+  }
+  facilitiesByRoster.set(roster, sites)
+  return sites
+}
+
 export const level = (rules: ReadRules, p: Point) =>
   parseInt(
     (p.under
@@ -82,32 +142,59 @@ export function center(rules: ReadRules, e: ReadActor): Point {
   return d ? { x: p.x + Math.floor(d.width / 2), y: p.y + Math.floor(d.height / 2) } : p
 }
 const obstacleKeys = new WeakMap<ReadRules, ReadonlySet<number>>()
+// Partial damage cannot affect passability. Collapse and repair invalidate
+// both the gap list and the derived terrain in invalidateSurface.
+const gapsByDeck = new WeakMap<object, readonly number[]>()
 export function brokenDeck(w: GameWorld) {
   const strength = w.rules.strategy!.bridgeStrength,
     damage = w.globals.economy!.bridgeDamage
-  return Object.keys(damage)
+  const cached = gapsByDeck.get(damage)
+  if (cached) return cached
+  const keys = Object.keys(damage)
     .map(Number)
     .filter((k) => damage[k]! >= strength)
+  gapsByDeck.set(damage, Object.freeze(keys))
+  return keys
 }
 export function intactObstacle(w: GameWorld, k: number) {
   const type = w.rules.map.match!.obstacles[k]
   const harm = w.globals.economy!.wallDamage[k]
   return !!type && (!harm || harm < w.rules.units[type]!.hp)
 }
-export function collapsed(w: GameWorld, gaps = brokenDeck(w)) {
-  // Copy the immutable terrain mask once per query. In dense forests this
-  // avoids an individual type / health lookup for every undamaged tree.
-  let fixed = obstacleKeys.get(w.rules)
-  if (!fixed) {
-    fixed = new Set(Object.keys(w.rules.map.match!.obstacles).map(Number))
-    obstacleKeys.set(w.rules, fixed)
-  }
-  const cells = new Set(fixed)
+function terrainKeys(rules: ReadRules) {
+  const cached = obstacleKeys.get(rules)
+  if (cached) return cached
+  const fixed = new Set(Object.keys(rules.map.match!.obstacles).map(Number))
+  if (Object.isFrozen(rules)) obstacleKeys.set(rules, fixed)
+  return fixed
+}
+function applyDamage<T extends CellMask | Set<number>>(w: GameWorld, cells: T, gaps: readonly number[]) {
   for (const key of Object.keys(w.globals.economy!.wallDamage)) {
     const k = Number(key)
     if (!intactObstacle(w, k)) cells.delete(k)
   }
   for (const k of gaps) if (!w.rules.map.match?.underDeck?.[k]) cells.add(k)
+  return cells
+}
+export function collapsed(w: GameWorld, gaps = brokenDeck(w)) {
+  return applyDamage(w, new Set(terrainKeys(w.rules)), gaps)
+}
+// Rebuild the dynamic layer for every survey. Only the original
+// terrain is immutable; a wall or bridge can change during a tick.
+const terrainMasks = new WeakMap<ReadRules, CellMask>()
+export function groundMask(w: GameWorld, gaps = brokenDeck(w)) {
+  let seed = terrainMasks.get(w.rules)
+  if (!seed) {
+    const { width, height } = w.rules.map
+    seed = CellMask.empty(width * height)
+    for (const k of terrainKeys(w.rules)) seed.add(k)
+    if (Object.isFrozen(w.rules)) terrainMasks.set(w.rules, seed)
+  }
+  return applyDamage(w, seed.copy(), gaps)
+}
+export function groundSurvey(w: GameWorld, ignore = 0) {
+  const cells = groundMask(w)
+  visitOccupied(w, ignore, false, (key) => cells.add(key))
   return cells
 }
 // A deployed aircraft reserves its ground cell as well as the air slot
@@ -118,24 +205,73 @@ export function landedEmplacement(rules: ReadRules, e: ReadActor) {
     !!(s?.deployed || (s?.deployment?.reverse && s.parked)) && tagged(rules, e.type, 'deploy-to-land')
   )
 }
-export function occupiedCells(w: GameWorld, ignore = 0, air = false) {
-  const set = air ? new Set<number>() : collapsed(w)
-  for (const e of w.entities()) {
-    if (
-      e.id === ignore ||
-      e.parts.missile ||
-      e.parts.service?.lift ||
-      e.parts.service?.mineRestUntil !== undefined
-    )
-      continue
+type CellSpan = { first: number; last: number }
+export function visitOccupied(
+  w: GameWorld,
+  ignore: number,
+  air: boolean,
+  add: (key: number, id: number) => void,
+  span?: CellSpan,
+) {
+  const { width } = w.rules.map
+  for (const e of w.roster()) {
+    if (e.id === ignore || e.parts.missile) continue
+    const origin = pointKey(w, position(e))
+    if (span && origin > span.last) continue
     const d = w.rules.strategy?.products[e.type]
+    // Include the whole footprint when any part can touch the requested
+    // interval. An anchor in an earlier row can still obstruct an exit.
+    if (span && origin + (d ? (d.height - 1) * width + d.width - 1 : 0) < span.first) continue
+    if (e.parts.service?.lift || e.parts.service?.mineRestUntil !== undefined) continue
     if ((w.rules.units[e.type]!.movement === 'air') !== air && (air || !landedEmplacement(w.rules, e)))
       continue
-    if (!d || d.width * d.height === 1) set.add(pointKey(w, position(e)))
-    else for (const p of footprint(position(e), d)) set.add(pointKey(w, p))
+    if (!d || d.width * d.height === 1) add(origin, e.id)
+    else
+      for (let y = 0; y < d.height; y++)
+        for (let x = 0; x < d.width; x++) add(origin + y * width + x, e.id)
   }
+}
+export function occupiedCells(w: GameWorld, ignore = 0, air = false, span?: CellSpan) {
+  const set = air ? new Set<number>() : collapsed(w)
+  visitOccupied(w, ignore, air, (key) => set.add(key), span)
   return set
 }
+// A player may ignore a departing factory or the approaching unit
+// itself, never another actor in the same cell. Entity ids start at 1.
+// Keep terrain, overlapping footprints and reservations blocked for all.
+export class Occupants {
+  private readonly cells: CellMask
+  // Only cells held by one actor have an entry in owners.
+  private readonly owners = new Map<number, number>()
+  constructor(w: GameWorld, air = false) {
+    const { width, height } = w.rules.map
+    this.cells = air ? CellMask.empty(width * height) : groundMask(w)
+    const { cells, owners } = this
+    visitOccupied(w, 0, air, (key, id) => {
+      if (cells.has(key)) owners.delete(key)
+      else {
+        cells.add(key)
+        owners.set(key, id)
+      }
+    })
+  }
+  reserve(key: number) {
+    this.cells.add(key)
+    this.owners.delete(key)
+  }
+  excluding(ignore: number) {
+    const { cells, owners } = this
+    return {
+      has(key: number) {
+        return cells.has(key) && owners.get(key) !== ignore
+      },
+    }
+  }
+  keys() {
+    return this.cells[Symbol.iterator]()
+  }
+}
+
 export function findExit(
   w: GameWorld,
   at: Point,
@@ -182,6 +318,31 @@ export interface Network {
   recovering: boolean
   disabledBuildings?: boolean
 }
+// A house can own thousands of units that affect its type counts and
+// prerequisites but supply no electricity, factories, radar or bonuses.
+// Only classify immutable rules. Health, grants and disabling stay live.
+function networkType(rules: ReadRules, type: string) {
+  const product = rules.strategy!.products[type]!
+  const unit = rules.units[type]!
+  const radar = unit.tags.includes('radar')
+  const recovering = unit.tags.includes('mcv') || unit.tags.includes('yard')
+  return {
+    product,
+    unit,
+    radar,
+    recovering,
+    plain:
+      !product.power &&
+      !product.extraPower &&
+      !product.costBonus &&
+      !product.psychicDetectionRadius &&
+      !product.provides.length &&
+      !product.producers.length &&
+      !radar &&
+      !recovering,
+  }
+}
+const networkTypes = new WeakMap<ReadRules, Map<string, ReturnType<typeof networkType>>>()
 export function network(
   rules: ReadRules,
   entities: Iterable<ReadActor>,
@@ -193,6 +354,11 @@ export function network(
     counts = new Map<string, number>(),
     factories = new Map<Lane, ReadActor[]>()
   const strategy = rules.strategy!
+  let types = networkTypes.get(rules)
+  if (!types) {
+    types = new Map()
+    if (Object.isFrozen(rules)) networkTypes.set(rules, types)
+  }
   const independent = new Set<string>()
   let costBonus: PriceGroups[] | undefined
   let psychic: ReadActor[] | undefined
@@ -207,16 +373,22 @@ export function network(
     recovering = false
   for (const e of entities) {
     if (e.owner !== id || e.parts.missile || e.parts.service?.wing) continue
-    const d = strategy.products[e.type]!,
-      s = e.parts.service!
+    let profile = types.get(e.type)
+    if (!profile) types.set(e.type, (profile = networkType(rules, e.type)))
+    const { product: d, unit: def } = profile
+    const s = e.parts.service!
     counts.set(e.type, (counts.get(e.type) ?? 0) + 1)
     if (d.group === 'aircraft' && !s.sortie) aircraft++
     if (s.disabledUntil > tick || s.frozenUntil > tick) {
-      if (!rules.units[e.type]!.speed) disabledBuildings = true
+      if (!def.speed) disabledBuildings = true
+      continue
+    }
+    providers.add(e.type)
+    if (profile.plain) {
+      if (s.grant) providers.add(s.grant)
       continue
     }
     if (d.power < 0) demand -= d.power
-    const def = rules.units[e.type]!
     const bonus =
       d.extraPower && (def.tags.includes('bio') || def.tags.includes('unit-absorb'))
         ? s.passengers.length * d.extraPower
@@ -230,7 +402,6 @@ export function network(
     if (d.costBonus) (costBonus ??= []).push(d.costBonus)
     if (d.psychicDetectionRadius && building(d) && !s.sale && (s.buildUntil ?? 0) <= tick)
       (psychic ??= []).push(e)
-    providers.add(e.type)
     for (const p of d.provides) {
       providers.add(p)
       if (p === 'purifier') purifiers++
@@ -241,14 +412,14 @@ export function network(
     }
     if (s.grant) providers.add(s.grant)
     for (const lane of d.producers) {
-      const list = factories.get(lane) ?? []
+      let list = factories.get(lane)
+      if (!list) factories.set(lane, (list = []))
       if (h.primary?.[lane] === e.id) list.unshift(e)
       else list.push(e)
-      factories.set(lane, list)
       if (lane === 'aircraft') pads += d.pads?.length ?? Math.min(d.width * d.height, d.occupants || 4)
     }
-    if (!radar && def.tags.includes('radar')) radar = true
-    if (!recovering && (def.tags.includes('mcv') || def.tags.includes('yard'))) recovering = true
+    if (profile.radar) radar = true
+    if (profile.recovering) recovering = true
   }
   const low = h.blackout > tick || demand > supply
   if (low) {
@@ -326,16 +497,17 @@ export function psychicSonar(rules: ReadRules, grid: Network, at: Point) {
     return radius && distanceSquared(center(rules, site), at) <= (radius * CELL) ** 2
   })
 }
-export const gridFor = (w: GameWorld, id: number) =>
-  network(w.rules, w.entities(), house(w, id), id, w.tick)
+export const gridFor = (w: GameWorld, id: number, actors = w.roster()) =>
+  network(w.rules, actors, house(w, id), id, w.tick)
 // Compute all owners at a phase boundary in entity order. Membership can
 // change during production, capture, combat or deployment, so a later
 // phase takes its own fresh reading.
-export function powerGrids(w: GameWorld) {
-  const groups = new Map(w.state.players.map((id) => [id, [] as Actor[]]))
-  for (const e of w.entities()) if (e.owner) groups.get(e.owner)!.push(e)
+export function powerGrids(w: GameWorld, roster = w.roster()) {
+  const groups: Actor[][] = []
+  for (const id of w.state.players) groups[id] = []
+  for (const e of roster) if (e.owner) groups[e.owner]!.push(e)
   const grids = new Map<number, Network>()
-  for (const [id, actors] of groups) grids.set(id, network(w.rules, actors, house(w, id), id, w.tick))
+  for (const id of w.state.players) grids.set(id, network(w.rules, groups[id]!, house(w, id), id, w.tick))
   return grids
 }
 
@@ -824,6 +996,7 @@ export function shedParasite(w: GameWorld, e: Actor) {
 // only when a span changes, never mutate the shared rules or serialize caches.
 const surfaces = new WeakMap<object, ReadRules>()
 export function invalidateSurface(w: GameWorld) {
+  gapsByDeck.delete(w.globals.economy!.bridgeDamage)
   surfaces.delete(w.globals.economy!.bridgeDamage)
 }
 export function surface(w: GameWorld): ReadRules {

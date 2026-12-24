@@ -23,6 +23,9 @@ export function observedTravel(
   const { motor, service: status } = e.parts
   const halt = status?.halt
   let moving = halt?.to ?? motor.next
+  // Only a continuing move can have a displayed stride without a
+  // reservation. Stationary guards need no terrain or product lookup.
+  if (!moving && e.parts.order.kind !== 'move') return { moving, travel: 0 }
   let credit = halt?.credit ?? motor.credit
   const d = rules.strategy?.products[e.type]
   const timing = rules.strategy?.timing
@@ -31,7 +34,6 @@ export function observedTravel(
   const key = status?.route[0]
   if (
     !moving &&
-    e.parts.order.kind === 'move' &&
     key !== undefined &&
     timing &&
     d?.driveSteps &&

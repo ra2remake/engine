@@ -9,7 +9,8 @@ interface WindowResult<A> {
   ordered: boolean
   items: readonly A[]
 }
-// Resolve repeated product metadata once per distinct type per phase.
+// Resolve product metadata once per distinct type. Only share it between
+// phases for immutable rules. Actor positions and ownership stay live.
 interface Profile {
   width: number
   height: number
@@ -17,7 +18,9 @@ interface Profile {
   launcher: boolean
   satellite: boolean
   screen: boolean
+  air: boolean
 }
+const profiles = new WeakMap<ReadRules, Map<string, Profile>>()
 const size = 8
 const sector = (coordinate: number) => Math.floor(coordinate / size)
 
@@ -26,7 +29,9 @@ const sector = (coordinate: number) => Math.floor(coordinate / size)
 // the caller. Index each anchor once and extend queries by the largest
 // possible footprint so that large buildings cannot disappear at an edge.
 export class Vicinity<A extends ReadActor = Actor> {
-  readonly #buckets = new Map<number, A[]>()
+  // Sector heads followed by one next link per actor. A zero link
+  // terminates a list, so actor indices are stored one-based.
+  readonly #buckets: Uint32Array | undefined
   // Adjacent units often scan exactly the same sectors, in one fixed
   // phase. Cache only the candidate list, never diplomacy, line of sight,
   // allegiance, range checks or the chosen target.
@@ -48,7 +53,11 @@ export class Vicinity<A extends ReadActor = Actor> {
   ) {
     this.#stride = Math.ceil(rules.map.width / size)
     this.#rows = Math.ceil(rules.map.height / size)
-    const types = new Map<string, Profile>()
+    let types = profiles.get(rules)
+    if (!types) {
+      types = new Map()
+      if (Object.isFrozen(rules)) profiles.set(rules, types)
+    }
     for (const e of actors) {
       let d = types.get(e.type)
       if (!d) {
@@ -61,15 +70,11 @@ export class Vicinity<A extends ReadActor = Actor> {
           launcher: unit.tags.includes('superweapon'),
           satellite: unit.tags.includes('satellite'),
           screen: !!product.gapRadius,
+          air: unit.movement === 'air',
         }
         types.set(e.type, d)
       }
-      if (
-        rules.units[e.type]!.movement === 'air' ||
-        e.parts.service?.lift ||
-        e.parts.service?.droppingUntil
-      )
-        this.airUnits.push(e)
+      if (d.air || e.parts.service?.lift || e.parts.service?.droppingUntil) this.airUnits.push(e)
       if (e.owner) {
         this.#sight = Math.max(this.#sight, d.sight, e.parts.service?.bunker ? sightOf(rules, e) : 0)
         if (d.launcher) this.launchers.push(e)
@@ -79,11 +84,20 @@ export class Vicinity<A extends ReadActor = Actor> {
       if (actors.length < 64) continue
       this.#left = Math.max(this.#left, d.width - 1)
       this.#up = Math.max(this.#up, d.height - 1)
-      const p = position(e)
-      const key = sector(p.y) * this.#stride + sector(p.x)
-      let list = this.#buckets.get(key)
-      if (!list) this.#buckets.set(key, (list = []))
-      list.push(e)
+    }
+    if (actors.length >= 64) {
+      const count = this.#stride * this.#rows
+      const links = new Uint32Array(count + actors.length)
+      // Insert backwards so an unordered query still visits each
+      // sector in the original simulation order.
+      for (let i = actors.length - 1; i >= 0; i--) {
+        const p = position(actors[i]!)
+        const key = sector(p.y) * this.#stride + sector(p.x)
+        if (key < 0 || key >= count) continue
+        links[count + i] = links[key]!
+        links[key] = i + 1
+      }
+      this.#buckets = links
     }
   }
   viewers(at: Point, width = 1, height = 1) {
@@ -93,7 +107,8 @@ export class Vicinity<A extends ReadActor = Actor> {
     return this.near(at, radius, 1, 1, true)
   }
   near(at: Point, radius: number, width = 1, height = 1, ordered = false): readonly A[] {
-    if (!this.#buckets.size) return this.actors
+    const links = this.#buckets
+    if (!links) return this.actors
     const left = Math.max(0, sector(at.x - radius - this.#left))
     const top = Math.max(0, sector(at.y - radius - this.#up))
     const right = Math.min(this.#stride - 1, sector(at.x + width - 1 + radius))
@@ -111,10 +126,11 @@ export class Vicinity<A extends ReadActor = Actor> {
     )
       return previous.items
     const result: A[] = []
+    const count = this.#stride * this.#rows
     for (let y = top; y <= bottom; y++) {
       for (let x = left; x <= right; x++) {
-        const list = this.#buckets.get(y * this.#stride + x)
-        if (list) for (const actor of list) result.push(actor)
+        for (let i = links[y * this.#stride + x]!; i; i = links[count + i - 1]!)
+          result.push(this.actors[i - 1]!)
       }
     }
     if (ordered) result.sort((a, b) => a.id - b.id)

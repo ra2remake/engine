@@ -1,20 +1,66 @@
 import { compile } from '../packages/content/index.js'
 import type { Pack } from '../packages/content/index.js'
-import type { BatchSource, CommittedBatch } from '../packages/contracts/protocol.js'
+import type { BatchSource, CommittedBatch, FrameResult } from '../packages/contracts/protocol.js'
+import { check } from '../packages/contracts/data.js'
 import { Session } from '../packages/session/index.js'
+import { sameData } from '../packages/output/index.js'
 import { Simulation } from '../packages/simulation/index.js'
 import { parseRules } from '../modules/tactics/definitions.js'
 import { tacticsSetup } from '../modules/tactics/index.js'
 import { createObserver } from '../modules/tactics/observation.js'
-import type { Row, Info, Signal } from '../modules/tactics/observation.js'
+import type { Row, Info, Signal, Chart } from '../modules/tactics/observation.js'
 import type { Tactics } from '../modules/tactics/model.js'
 import type { Snapshot } from '../packages/simulation/world.js'
 import { ReplayInput } from '../packages/input/replay.js'
 
-export type Match = Session<Tactics, Row, Info, Signal>
+export type Match = Session<Tactics, Row, Info, Signal> & { chart(player: number): Chart }
 export type Tape = ReturnType<Match['finishRecording']>
 
 export { readAddons } from './mods.js'
+
+// Only the built-in projector produces these two fixed record layouts.
+// A new sibling field must be handled before the comparator will compile.
+// Orders, statuses and combat effects have many variants. Keep comparing
+// their entire contents, with the identity shortcut for frozen values.
+type Complete<T, K extends keyof T> = Exclude<keyof T, K> extends never ? T : never
+type ObservedRow = Complete<
+  Row,
+  'id' | 'owner' | 'type' | 'hp' | 'maxHp' | 'x' | 'y' | 'under' | 'neutral' | 'combat' | 'own'
+>
+type PrivateRow = Complete<
+  NonNullable<Row['own']>,
+  'order' | 'stage' | 'heat' | 'readyAt' | 'fireAt' | 'controllers' | 'status'
+>
+function sameRow(a: ObservedRow, b: Row) {
+  if (a === b) return true
+  if (
+    a.id !== b.id ||
+    a.type !== b.type ||
+    a.owner !== b.owner ||
+    a.hp !== b.hp ||
+    a.maxHp !== b.maxHp ||
+    a.x !== b.x ||
+    a.y !== b.y ||
+    a.under !== b.under ||
+    a.neutral !== b.neutral ||
+    !sameData(a.combat, b.combat)
+  )
+    return false
+  const x: PrivateRow | undefined = a.own,
+    y = b.own
+  if (x === y) return true
+  return (
+    !!x &&
+    !!y &&
+    x.stage === y.stage &&
+    x.heat === y.heat &&
+    x.readyAt === y.readyAt &&
+    x.fireAt === y.fireAt &&
+    x.controllers === y.controllers &&
+    sameData(x.order, y.order) &&
+    sameData(x.status, y.status)
+  )
+}
 
 export function scenario(packs: readonly Pack[], mapId: string, keepOrder = false) {
   const compiled = compile(packs, mapId, parseRules, keepOrder)
@@ -24,12 +70,49 @@ export function scenario(packs: readonly Pack[], mapId: string, keepOrder = fals
     source?: BatchSource,
     pending?: CommittedBatch,
   ): Match {
+    const observer = createObserver(compiled.rules)
+    // Several seats can see the very same combat data each tick.
+    // Compare only exact pairs of public rows within this publication.
+    const results = new Map<Row, { before: Row; equal: boolean }>()
+    let comparedAt: number | undefined
+    function samePublishedRow(before: Row, after: Row) {
+      if (before.own || after.own || before.combat === after.combat) return sameRow(before, after)
+      const prior = results.get(after)
+      if (prior?.before === before) return prior.equal
+      const equal = sameRow(before, after)
+      results.set(after, { before, equal })
+      return equal
+    }
     const { simulation, read } = Simulation.withReader(
       setup,
       typeof initial === 'number' ? { seed: initial, players: compiled.rules.map.players } : initial,
-      createObserver(compiled.rules),
+      (s, player: number, frame?: FrameResult, overview: boolean = false, chart: boolean = false) =>
+        chart ? observer.chart(s, player) : observer(s, player, frame, overview),
     )
-    return new Session(simulation, { detached: read }, source, pending)
+    const session = new Session<Tactics, Row, Info, Signal>(
+      simulation,
+      {
+        sameRow: samePublishedRow,
+        detached(player, frame, overview) {
+          if (comparedAt !== frame?.tick) {
+            results.clear()
+            comparedAt = frame?.tick
+          }
+          const projection = read(player, frame, overview)
+          check('view' in projection, 'INVALID_PROJECTION')
+          return projection
+        },
+      },
+      source,
+      pending,
+    )
+    return Object.assign(session, {
+      chart(player: number) {
+        const chart = read(player, undefined, false, true)
+        check('info' in chart, 'INVALID_CHART')
+        return chart
+      },
+    })
   }
   return {
     compiled,

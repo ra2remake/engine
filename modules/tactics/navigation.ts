@@ -51,8 +51,16 @@ import {
   spec,
   tagged,
 } from './base.js'
-import type { Obstacles } from './path.js'
-import { connectedTo, canApproach, findPath, partition, stepCost, reachable } from './path.js'
+import type { LandingSearch, Obstacles } from './path.js'
+import {
+  approachRegions,
+  connectedTo,
+  canApproach,
+  findPath,
+  partition,
+  stepCost,
+  reachable,
+} from './path.js'
 import { canCharge } from './interaction.js'
 import {
   rescueGrapple,
@@ -67,6 +75,61 @@ import { owned, point, packYard } from './production.js'
 
 // Correct blocked ground clicks before committing a mission. Keep ordinary
 // clicks cheap and leave moving obstacles to the reservation system.
+// Consecutive ground moves change orders, never occupancy. Check every
+// player's sequence so a command in between (e.g. a build, sell or
+// deployment) ends reuse. Only the physical layout crosses player turns.
+interface MoveGroup {
+  owner: number
+  tick: number
+  sequence: Record<number, number>
+  space: Occupation
+  regions: Map<string, ReturnType<typeof approachRegions>>
+}
+const moves = new WeakMap<GameWorld, MoveGroup>()
+function approachTest(w: GameWorld, e: Actor, c: Command, search: LandingSearch) {
+  const from = position(e),
+    origin = pointKey(w, from),
+    move = w.rules.units[e.type]!.movement,
+    rules = surface(w)
+  const jump = tagged(w.rules, e.type, 'chronojump')
+  function single(occupied: Set<number>) {
+    occupied.delete(origin)
+    return jump
+      ? (p: Point) => terrainSpeed(rules, move, p) && !occupied.has(pointKey(w, p))
+      : connectedTo(rules, move, [from], occupied)
+  }
+  if (move === 'air' || (c.type !== 'order:move' && c.type !== 'order:advance'))
+    return single(new Set(new Occupation(w).obstacles(e)))
+  let group = moves.get(w)
+  if (
+    !group ||
+    group.tick !== w.tick ||
+    w.state.players.some((id) => group!.sequence[id] !== w.state.sequence[id])
+  ) {
+    group = {
+      owner: c.playerId,
+      tick: w.tick,
+      sequence: { ...w.state.sequence },
+      space: new Occupation(w),
+      regions: new Map(),
+    }
+    moves.set(w, group)
+  } else if (group.owner !== c.playerId) {
+    // Infantry slots, crushing and crate pickup depend on the new owner.
+    group.owner = c.playerId
+    group.regions.clear()
+  }
+  group.sequence[c.playerId] = c.sequence
+  const blocked = group.space.obstacles(e, true)
+  // Ramps, repair bays and the worker's own mine have private permissions.
+  if (jump || (!blocked.group && blocked !== group.space.ground)) return single(new Set(blocked))
+  let regions = group.regions.get(e.type)
+  if (regions === undefined) {
+    regions = approachRegions(rules, move, blocked, search.at)
+    group.regions.set(e.type, regions)
+  }
+  return regions ? regions(from, search) : single(new Set(blocked))
+}
 function destination(w: GameWorld, e: Actor, c: Command) {
   const at = point(w, c)
   if (!at) return null
@@ -107,18 +170,13 @@ function destination(w: GameWorld, e: Actor, c: Command) {
         )))
   )
     return at
-  const from = position(e),
-    occupied = new Set(new Occupation(w).obstacles(e))
-  occupied.delete(pointKey(w, from))
-  const jump = tagged(w.rules, e.type, 'chronojump')
-  const valid = jump
-    ? (p: Point) => terrainSpeed(surface(w), move, p) && !occupied.has(pointKey(w, p))
-    : connectedTo(surface(w), move, [from], occupied)
+  const from = position(e)
+  const search = { at, first: 1, last: Math.max(w.rules.map.width, w.rules.map.height) - 1 }
+  const valid = approachTest(w, e, c, search)
   let best: Point | null = null,
     distance = Infinity,
     approach = Infinity
-  const extent = Math.max(w.rules.map.width, w.rules.map.height)
-  for (let radius = 1; radius < extent && (radius * CELL) ** 2 <= distance; radius++) {
+  for (let radius = search.first; radius <= search.last && (radius * CELL) ** 2 <= distance; radius++) {
     for (const p of ring(at, 1, 1, radius)) {
       const d = distanceSquared(at, p),
         a = distanceSquared(from, p)
@@ -416,24 +474,23 @@ function passMiner(w: GameWorld, e: Actor, to: Point, cells: Occupation, occupie
   return false
 }
 
-function route(
-  w: GameWorld,
-  e: Actor,
-  to: Point,
-  range: number,
-  occupied: Obstacles,
-  occupation: Occupation,
-) {
+function route(w: GameWorld, e: Actor, to: Point, range: number, occupation: Occupation) {
   const s = service(e),
     p = position(e),
     movement = w.rules.units[e.type]!.movement
+  let reservations: Obstacles | undefined
+  function free(key: number, side = false) {
+    if (!reservations && occupation.vacant(key, movement === 'air')) return true
+    const cells = (reservations ??= occupation.obstacles(e))
+    return !cells.has(key) || (side && !!cells.permitCorner?.(key))
+  }
   // A corner-only barracks exit can squeeze between two occupied sides.
   // This exception expires as soon as the soldier leaves the foundation.
   if (
     onRamp(w, e) &&
     spec(w, e).group === 'infantry' &&
     Math.max(Math.abs(p.x - to.x), Math.abs(p.y - to.y)) === 1 &&
-    !occupied.has(pointKey(w, to)) &&
+    free(pointKey(w, to)) &&
     terrainSpeed(surface(w), movement, to)
   )
     return to
@@ -460,15 +517,11 @@ function route(
         ? k + width * height
         : k
     }
-    const clearSide = (a: Point) => {
-      const k = corner(a)
-      return !occupied.has(k) || !!occupied.permitCorner?.(k)
-    }
     if (
-      !occupied.has(next) &&
+      free(next) &&
       (!(x - p.x && y - p.y) ||
         (movement === 'air' && !!w.rules.strategy?.timing) ||
-        (clearSide({ x, y: p.y }) && clearSide({ x: p.x, y })))
+        (free(corner({ x, y: p.y }), true) && free(corner({ x: p.x, y }), true)))
     )
       return target
     s.route = []
@@ -479,6 +532,7 @@ function route(
   }
   // A formation may be ordered to a single cell. Settle near an occupied
   // destination, while reserving exact docking positions for harvesters.
+  const occupied = reservations ?? occupation.obstacles(e)
   const busy = range === 0 && occupied.has(pointKey(w, to))
   const host = busy && s.mission?.kind === 'enter' ? w.get(s.mission.target) : undefined
   if (host && tagged(w.rules, host.type, 'depot') && spec(w, e).group === 'vehicle') {
@@ -511,7 +565,16 @@ function route(
     return findPath(surface(w), p, target, movement, occupied, reach, axisFirst)
   }
   let path = !radius && !connected(p, to) ? null : search(to, radius)
-  if (!path && busy && connected(p, to) && s.mission?.kind === 'advance') {
+  // Every one-cell approach to a neighbour is at most sqrt(5) cells
+  // from the original target. A failed three-cell search ruled all of
+  // them out already. Keep the layer-specific fallback for tunnel exits.
+  if (
+    !path &&
+    busy &&
+    (radius < 3 * CELL || to.under) &&
+    connected(p, to) &&
+    s.mission?.kind === 'advance'
+  ) {
     for (const near of ring(to))
       if (!occupied.has(pointKey(w, near)) && terrainSpeed(surface(w), movement, near)) {
         path = search(near, CELL)
@@ -562,8 +625,11 @@ export const navigation: System<Tactics> = {
   version: 'battle-9',
   after: ['strategy:orders'],
   update(w) {
+    moves.delete(w)
     let occupation: Occupation | undefined
-    for (const e of w.entities()) {
+    const actors = w.roster()
+    for (const e of actors) {
+      if (!w.remains(actors, e)) continue
       const s = service(e),
         patrol = s.patrol
       if (s.leap) continue
@@ -587,13 +653,13 @@ export const navigation: System<Tactics> = {
       }
       if (
         w.rules.strategy!.timing?.flightLevel &&
-        spec(w, e).fixedWing &&
-        spec(w, e).flightTurnRate &&
-        tagged(w.rules, e.type, 'airport-bound') &&
         (s.flight?.fighter ||
           s.mission?.kind === 'rearm' ||
           e.parts.order.kind === 'attack' ||
-          e.parts.order.kind === 'bombard')
+          e.parts.order.kind === 'bombard') &&
+        spec(w, e).fixedWing &&
+        spec(w, e).flightTurnRate &&
+        tagged(w.rules, e.type, 'airport-bound')
       ) {
         if (!s.parked || e.parts.order.kind !== 'idle')
           flyFighter(w, e, (occupation ??= new Occupation(w)))
@@ -771,12 +837,11 @@ export const navigation: System<Tactics> = {
         delete s.halt
       }
       occupation ??= new Occupation(w)
-      const occupied = occupation.obstacles(e)
       if (s.mission?.kind !== 'exit' && tagged(w.rules, e.type, 'chronojump')) {
-        jump(w, occupation, e, end.at, end.range, occupied)
+        jump(w, occupation, e, end.at, end.range, occupation.obstacles(e))
         continue
       }
-      const next = route(w, e, end.at, end.range, occupied, occupation)
+      const next = route(w, e, end.at, end.range, occupation)
       e.parts.weapon.fireAt = null
       if (next && !occupation.claim(e, routeKey(w.rules.map.width, w.rules.map.height, next))) {
         // Keep the route while the winner enters this cell. Replan

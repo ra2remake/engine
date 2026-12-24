@@ -4,12 +4,15 @@ import type { Pack, LockedPackage } from '../packages/content/index.js'
 import { digest, type Fields, type Json } from '../packages/contracts/data.js'
 import type { PlayerIntent } from '../packages/contracts/protocol.js'
 import type { View, Delta } from '../packages/output/index.js'
-import type { Row, Info, Signal } from '../modules/tactics/observation.js'
+import type { Row, Info, Signal, EconomyView } from '../modules/tactics/observation.js'
+import type { Lane, BuildJob } from '../modules/tactics/strategy.js'
 import type { BotPlugin } from './local-match.js'
 import type { BotType, MapEntry } from './bridge.js'
 import type { Launch } from './records.js'
 
-export const networkVersion = 4
+export const networkVersion = 5
+export const maxInputBatch = 128
+export const maxClientMessageLength = 65536
 export const spectatorLimit = 20
 export type SpectatorMode = 'off' | 'follow' | 'all'
 export type DefeatMode = 'team' | 'all'
@@ -148,6 +151,7 @@ export type ClientMessage =
   | { type: 'ready'; room: string; hash: string }
   | { type: 'chat'; text: string }
   | { type: 'input'; room: string; intent: PlayerIntent }
+  | { type: 'inputs'; room: string; intents: PlayerIntent[] }
   | { type: 'mod'; room: string; mod: string; data: Json }
   | { type: 'restore' | 'replay'; id: number }
 export type Start = {
@@ -160,15 +164,39 @@ export type Start = {
   grant: ViewGrant
   beacons?: Beacon[]
 }
+// Non-overlapping edits, addressed in the previous authorized array. The
+// inserted values are never global object IDs or simulation revisions.
+export type Edit<T> = [at: number, remove: number, ...insert: T[]]
+type Own = NonNullable<Row['own']>
+export type RowChange = Pick<Row, 'id'> &
+  Partial<Omit<Row, 'combat' | 'own'>> & {
+    combat?: Partial<NonNullable<Row['combat']>>
+    own?: Partial<Omit<Own, 'status'>> & { status?: Partial<NonNullable<Own['status']>> }
+  }
+// The length identifies travel, x/y, or x/y with travel. These are
+// differences from the same actor in the preceding authorized frame.
+// An absent offset starts at (0,0). Losing an offset still sends a row.
+export type MotionChange =
+  | [id: number, travel: number]
+  | [id: number, x: number, y: number]
+  | [id: number, x: number, y: number, travel: number]
+export type BridgeChange = [cell: number, damage: number | null]
 export interface Frame {
   type: 'frame'
   baseTick: number
   nextTick: number
   rows: Delta<Row, Info>['rows']
+  changed?: (RowChange | MotionChange)[]
   left: readonly number[]
   info: Partial<Info>
   economy?: Partial<NonNullable<Info['economy']>>
   removed?: string[]
+  clearSeekers?: true
+  visibleEdits?: Edit<number>[]
+  blindEdits?: Edit<number>[]
+  bridgeEdits?: BridgeChange[]
+  fieldEdits?: Edit<EconomyView['fields'][number]>[]
+  queueEdits?: Partial<Record<Lane, Edit<BuildJob>>>
   events: readonly Signal[]
 }
 export type ServerMessage =

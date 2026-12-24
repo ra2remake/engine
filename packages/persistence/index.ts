@@ -1,4 +1,4 @@
-import { canonical, check, digestBytes, integer, record } from '../contracts/data.js'
+import { canonical, canonicalEnvelope, check, digestBytes, integer, record } from '../contracts/data.js'
 
 export type FileKind = 'save' | 'replay'
 export const MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -8,7 +8,15 @@ const headerLimit = 512
 // File I/O belongs to the host. The digest covers the exact UTF-8 payload.
 // This detects damaged local files, it is not a signature or an anti-cheat mechanism.
 export function packFile(kind: FileKind, data: unknown): string {
-  const body = canonical({ kind, data })
+  return wrapFile(kind, canonical({ kind, data }))
+}
+export function packSnapshot(kind: FileKind, data: { snapshot: object }) {
+  return wrapFile(
+    kind,
+    canonicalEnvelope(data.snapshot, (startHash) => ({ kind, data: { ...data, startHash } })),
+  )
+}
+function wrapFile(kind: FileKind, body: string) {
   const bytes = encoder.encode(body)
   const header = JSON.stringify({
     magic: 'RTS-LAB',

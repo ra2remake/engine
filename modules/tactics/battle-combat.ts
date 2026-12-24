@@ -1,4 +1,5 @@
 import { direction, turn as turnPlane } from './angles.js'
+import { depositsChanged } from './deposits.js'
 import { infantryPost } from './garrison.js'
 import { assist, enlist, prismDamage } from './prism.js'
 import { bunkerOrigin, bunkerHeading } from './bunker.js'
@@ -76,7 +77,8 @@ import {
   pointKey,
   building,
   center,
-  powerGrids,
+  gridFor,
+  facilities,
   nearActor,
   service,
   spec,
@@ -271,14 +273,15 @@ function fire(
     if (turn && def.tags.includes('turret'))
       aimVehicle(s, aim.x - origin.x, aim.y - origin.y, turn, true, false, w.tick)
   }
+  // An approaching army keeps its attack orders between steps. Do not
+  // survey the house network or look for spotters until a shot can reach.
   if (
-    (target &&
-      (!attackAllowed(w, e, target) ||
-        !canSee(w, e.owner, target, e, area, order.kind === 'attack' && order.force))) ||
     s.walk?.shift ||
-    !operational(w, e, currentGrid) ||
     (!interceptor && pass?.release === undefined && dist > choice.range ** 2) ||
-    dist < choice.meta.minimum ** 2
+    dist < choice.meta.minimum ** 2 ||
+    (target && !attackAllowed(w, e, target)) ||
+    !operational(w, e, currentGrid) ||
+    (target && !canSee(w, e.owner, target, e, area, order.kind === 'attack' && order.force))
   ) {
     if (s.structuralBeam) delete s.structuralBeam
     if (s.prismHelpers) delete s.prismHelpers
@@ -1062,7 +1065,10 @@ function impact(
       for (let y = aim.y - radius; y <= aim.y + radius; y++) {
         const k = pointKey(w, { x, y }),
           f = fields[k]
-        if (f && distanceSquared(f, aim) <= weapon.radius ** 2 && --f.amount <= 0) delete fields[k]
+        if (f && distanceSquared(f, aim) <= weapon.radius ** 2) {
+          if (--f.amount <= 0) delete fields[k]
+          depositsChanged(fields, k)
+        }
       }
   }
   const mapKey = aim.x + aim.y * w.rules.map.width
@@ -1362,7 +1368,7 @@ export function defeatHouse(w: GameWorld, owner: number) {
     nextId = 0
   const area = () => {
     if (!index || nextId !== w.state.nextEntityId) {
-      index = new Vicinity(w.rules, [...w.entities()])
+      index = new Vicinity(w.rules, w.roster())
       nextId = w.state.nextEntityId
     }
     return index
@@ -1393,21 +1399,25 @@ export const battleCombat: System<Tactics> = {
   update(w) {
     // No impacts occur until the firing pass has finished. The power
     // grid is invariant throughout it and idle armies need no survey.
-    let grids: Map<number, Network> | undefined
-    const currentGrid = (owner: number) => (grids ??= powerGrids(w)).get(owner)!
+    const grids: Network[] = []
+    const currentGrid = (owner: number) => (grids[owner] ??= gridFor(w, owner, facilities(w).combatPower))
     let index: Vicinity | undefined,
       nextId = 0
     // Firing itself never moves units. Impacts can unload a garrison or
     // pull a target. Rebuild for those changes, filter removals on lookup.
     const area = () => {
       if (!index || nextId !== w.state.nextEntityId) {
-        index = new Vicinity(w.rules, [...w.entities()])
+        index = new Vicinity(w.rules, w.roster())
         nextId = w.state.nextEntityId
       }
       return index
     }
+    // The impact pass below must continue to see live power changes.
+    const spotters = Object.assign(() => area(), { grid: currentGrid })
     const arriving: Actor[] = []
-    for (const e of w.entities()) {
+    const actors = w.roster()
+    for (const e of actors) {
+      if (!w.remains(actors, e)) continue
       if (e.parts.service?.leap) continue
       if (e.parts.missile) {
         if (e.parts.missile.shot.due <= w.tick) arriving.push(e)
@@ -1427,10 +1437,10 @@ export const battleCombat: System<Tactics> = {
             !(tagged(w.rules, e.type, 'miner') && tagged(w.rules, e.type, 'opportunity')))
         )
           returnTurret(w, e)
-        const mounts = order.kind === 'bombard' ? undefined : mountedGuns(w, e, area)
+        const mounts = order.kind === 'bombard' ? undefined : mountedGuns(w, e, spotters)
         if (mounts) {
           for (const mount of mounts) {
-            const shot = fire(w, e, currentGrid, area, mount)
+            const shot = fire(w, e, currentGrid, spotters, mount)
             if (shot) w.globals.shots.push(shot)
           }
           continue
@@ -1443,7 +1453,7 @@ export const battleCombat: System<Tactics> = {
           !e.parts.service?.structuralBeam
         )
           continue
-        let shot = fire(w, e, currentGrid, area)
+        let shot = fire(w, e, currentGrid, spotters)
         if (shot) {
           w.globals.shots.push(shot)
           if (
@@ -1452,7 +1462,7 @@ export const battleCombat: System<Tactics> = {
           ) {
             const count = w.rules.strategy!.weapons[shot.weapon]!.burst
             for (let n = 1; n < count && e.parts.service.burst; n++) {
-              shot = fire(w, e, currentGrid, area)
+              shot = fire(w, e, currentGrid, spotters)
               if (!shot) break
               w.globals.shots.push(shot)
             }
@@ -1537,7 +1547,9 @@ export const battleCombat: System<Tactics> = {
       w.remove(e.id)
       impact(w, e.parts.missile!.shot, area, blast)
     }
-    for (const e of w.entities()) {
+    const survivors = w.roster()
+    for (const e of survivors) {
+      if (!w.remains(survivors, e)) continue
       if (!e.owner) continue
       const c = e.parts.control
       if (c.links.length || c.overloadAt !== null) {

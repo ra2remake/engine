@@ -7,6 +7,100 @@ export function minimumCost(dx: number, dy: number, diagonal: boolean) {
   return Math.min(dx, dy) * DIAGONAL + Math.abs(dx - dy) * CELL
 }
 
+// On a flat grid with just two edge costs, Dijkstra's candidates from
+// straight moves arrive in cost order. So do those from diagonals. Merge
+// two FIFO queues instead of maintaining a heap for the reverse search.
+export class UniformDistances {
+  readonly #axis: Uint32Array
+  readonly #corner: Uint32Array
+  #probe?: Float64Array
+  constructor(size: number) {
+    this.#axis = new Uint32Array(size)
+    this.#corner = new Uint32Array(size)
+  }
+  // A formation needs the whole field. A single mover can stop when its
+  // distance is final. Limit this speculative work on large open maps.
+  measure(
+    stride: number,
+    goals: readonly { key: number }[],
+    diagonal: boolean,
+    open: (key: number) => boolean,
+    start?: number,
+    forward?: { stamp: number; distances: Float64Array; visited: Uint32Array },
+  ) {
+    let limit = Infinity
+    const originX = (start ?? 0) % stride,
+      originY = Math.floor((start ?? 0) / stride)
+    const axis = this.#axis,
+      corner = this.#corner
+    const cost =
+      start === undefined
+        ? new Float64Array(axis.length)
+        : (this.#probe ??= new Float64Array(axis.length)).fill(0)
+    let a = 0,
+      end = 0,
+      d = 0,
+      tail = 0
+    for (const goal of goals) {
+      cost[goal.key] = 1
+      axis[end++] = goal.key
+    }
+    // Zero means unseen. A tentative diagonal is stored negated. Only
+    // a shorter straight step can replace it, and a straight arrival
+    // can never be improved. Each cell enters each queue at most once.
+    function straight(key: number, value: number) {
+      const old = cost[key]!
+      // An earlier arrival at either side can reach the diagonal cell
+      // with a straight step at no greater cost.
+      if (old > 0) return old > value - CELL
+      if (old < 0 && -old <= value) return true
+      if (!old && !open(key)) return false
+      cost[key] = value
+      axis[end++] = key
+      return true
+    }
+    function cross(key: number, value: number) {
+      if (cost[key] || !open(key)) return
+      cost[key] = -value
+      corner[tail++] = key
+    }
+    while (a < end || d < tail) {
+      while (d < tail && cost[corner[d]!]! > 0) d++
+      if (a === end && d === tail) break
+      const key =
+        d === tail || (a < end && cost[axis[a]!]! <= -cost[corner[d]!]!) ? axis[a++]! : corner[d++]!
+      const current = Math.abs(cost[key]!)
+      cost[key] = current
+      if (key === start) break
+      if (start !== undefined && a + d > 49152) return
+      // A forward visit supplies a legal prefix. This suffix completes
+      // a route, so a longer optimistic total cannot lie on any best route.
+      if (forward && start !== undefined && forward.visited[key] === forward.stamp)
+        limit = Math.min(limit, current + forward.distances[key]!)
+      if (limit < Infinity) {
+        const dx = Math.abs((key % stride) - originX)
+        const dy = Math.abs(Math.floor(key / stride) - originY)
+        if (current + minimumCost(dx, dy, diagonal) > limit) {
+          continue
+        }
+      }
+      const next = current + CELL
+      const left = straight(key - 1, next),
+        right = straight(key + 1, next)
+      const up = straight(key - stride, next),
+        down = straight(key + stride, next)
+      if (diagonal) {
+        const across = current + DIAGONAL
+        if (left && up) cross(key - 1 - stride, across)
+        if (right && up) cross(key + 1 - stride, across)
+        if (left && down) cross(key - 1 + stride, across)
+        if (right && down) cross(key + 1 + stride, across)
+      }
+    }
+    return cost
+  }
+}
+
 // Every path must touch an opening on each intervening row or column.
 // Ignore all obstacles except one long blocked interval. Costs to its
 // closest possible opening from either side give two lower bounds.

@@ -1,10 +1,10 @@
 import { surface, shedParasite } from './base.js'
 import { allied } from './model.js'
 import { entryDuration, infantryOffset, walkStep } from './walking.js'
-import { Occupation } from './occupation.js'
+import { groundOccupied, dockingObstacles, Occupation } from './occupation.js'
 import { mineDoor } from './foundation.js'
-import { DepositSearch } from './deposits.js'
-import { reachable, connectedTo } from './path.js'
+import { DepositSearch, depositsChanged } from './deposits.js'
+import { reachable, connectedTo, approachRegions } from './path.js'
 import type { GameWorld, Actor, Point } from './model.js'
 import { distanceSquared, facing, inside, position, same, stop, terrainSpeed, CELL } from './model.js'
 import type { Mission } from './strategy.js'
@@ -17,7 +17,10 @@ import {
   findExit,
   house,
   nearActor,
+  facilities,
   occupiedCells,
+  groundSurvey,
+  Occupants,
   pointKey,
   ring,
   service,
@@ -66,7 +69,8 @@ function fieldGrowth(w: GameWorld) {
   } else if (rules.mineDelay && !(w.tick % rules.mineDelay)) vents.push(...options.mines)
   if (!grow && !spread && !vents.length) return
   const fields = eco.deposits
-  const taken = occupiedCells(w)
+  depositsChanged(fields)
+  const taken = groundSurvey(w)
   function seed(origin: Point, radius: number, domain: string, amount = 1) {
     const choices = [...ring(origin, 1, 1, radius)].filter((p) => {
       if (!inside(w.rules.map, p)) return false
@@ -124,12 +128,12 @@ function selectDeposit(
     def = w.rules.units[e.type]!
   const slave = tagged(w.rules, e.type, 'worker'),
     home = slave ? w.get(s.factory) : null
-  const busy = occupiedCells(w, e.id)
+  const busy = groundSurvey(w, e.id)
   const map = w.rules.map
   const staticAccess = reachable(surface(w), def.movement)
   const connected =
     w.tick < s.avoidUntil
-      ? connectedTo(surface(w), def.movement, [p], busy)
+      ? connectedTo(surface(w), def.movement, [p], (k) => busy.has(k))
       : (at: Point) => staticAccess(p, at)
   const fields = w.globals.economy!.deposits
   const cfg = w.rules.strategy!
@@ -252,7 +256,7 @@ function mineExit(w: GameWorld, mine: Actor, type: string, slot: number, ignore 
     start = center(w.rules, mine),
     box = spec(w, mine)
   const movement = w.rules.units[type]!.movement
-  const busy = occupiedCells(w, ignore)
+  const busy = groundSurvey(w, ignore)
   const direction = scatterBearings[slot]![w.random.below('harvest:scatter', 5)]!
   const exits = [...ring(origin, box.width, box.height)].filter(
     (p) => distanceSquared(start, p) <= 2 * CELL * CELL,
@@ -265,14 +269,16 @@ function mineExit(w: GameWorld, mine: Actor, type: string, slot: number, ignore 
   for (const at of exits.sort((a, b) => priority(a) - priority(b))) {
     if (!terrainSpeed(surface(w), movement, at)) continue
     if (!busy.has(pointKey(w, at))) return at
-    const others = [...w.entities()].filter(
-      (e) =>
-        e.id !== ignore &&
-        same(position(e), at) &&
-        w.rules.units[e.type]!.movement !== 'air' &&
-        !e.parts.missile &&
-        !service(e).lift,
-    )
+    const others = w
+      .roster()
+      .filter(
+        (e) =>
+          e.id !== ignore &&
+          same(position(e), at) &&
+          w.rules.units[e.type]!.movement !== 'air' &&
+          !e.parts.missile &&
+          !service(e).lift,
+      )
     const door = same(at, north)
     if (
       (door || others.length > 0) &&
@@ -402,7 +408,7 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
     chrono = tagged(w.rules, e.type, 'chrono')
   // Reserve only the final approach. Vehicles still crossing the map
   // cannot monopolise the platform. Recheck before relocating a miner.
-  let occupied: Set<number> | undefined
+  let occupied: Occupation['ground'] | undefined
   let accessible: ((at: Point) => boolean) | undefined
   if (!slave && !chrono && s.blocked >= 3) {
     occupied = new Occupation(w).ground
@@ -412,7 +418,8 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
   let bay: Point | undefined
   let depot: Actor | undefined,
     distance = Infinity
-  for (const b of w.entities()) {
+  const manager = slave && w.get(s.factory)
+  for (const b of slave ? (manager ? [manager] : []) : facilities(w).refineries) {
     if (
       b.parts.service?.sale ||
       (b.parts.service?.frozenUntil ?? 0) > w.tick ||
@@ -424,10 +431,7 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
     if (!requested && b.owner !== e.owner) continue
     // The slave manager belongs to both chassis. Only its own workers
     // can enter the vehicle. Ordinary miners still require a refinery.
-    if (slave) {
-      if (b.id !== s.factory || !spec(w, b).worker) continue
-    } else if (!building(spec(w, b)) || !tagged(w.rules, b.type, 'refinery') || spec(w, b).worker)
-      continue
+    if (slave && !spec(w, b).worker) continue
     const offset = spec(w, b).unload
     const platform = offset && { x: position(b).x + offset.x, y: position(b).y + offset.y }
     // Legacy scenarios with no platform definition use perimeter delivery.
@@ -438,15 +442,17 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
       if (!terrainSpeed(surface(w), def.movement, platform)) continue
       if (!same(p, platform)) {
         if (!chrono && (!connected(p, platform) || (accessible && !accessible(platform)))) continue
-        // Reuse the navigation mask for all candidates. A platform is a
-        // driveable apron, not a square covered by the building itself.
-        occupied ??= new Occupation(w).ground
-        if (occupied.has(pointKey(w, platform))) continue
+        // Only blocked miners need a complete navigation mask.
+        if (occupied ? occupied.has(pointKey(w, platform)) : groundOccupied(w, platform)) continue
         let taken = false
-        for (const other of w.entities()) {
-          if (other.id === e.id || other.parts.missile || w.rules.units[other.type]!.movement === 'air')
-            continue
+        for (const other of w.roster()) {
+          if (other.id === e.id || other.parts.missile) continue
           const task = other.parts.service?.mission
+          if (
+            (!other.parts.motor.next && task?.kind !== 'gather') ||
+            w.rules.units[other.type]!.movement === 'air'
+          )
+            continue
           // Give a truck already at the door the next slot. A distant
           // claimant otherwise reserves the bay for its entire approach
           // and sends the nearer truck back into oncoming traffic.
@@ -626,7 +632,7 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
           !same(p, entry) &&
           inside(w.rules.map, entry) &&
           connected(p, entry) &&
-          !occupiedCells(w, e.id).has(pointKey(w, entry))
+          !groundSurvey(w, e.id).has(pointKey(w, entry))
         ) {
           m.target = entry
           navigate(e, entry)
@@ -661,7 +667,7 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
   const door = slave && timing?.slaveMiner ? center(w.rules, depot) : undefined
   // A worker can share an approach tile with two others. Using the
   // vehicle occupancy mask here would force a detour before navigation.
-  const busy = door ? new Occupation(w).obstacles(e) : occupiedCells(w, e.id)
+  const busy = door ? dockingObstacles(w, e, depot) : groundSurvey(w, e.id)
   const entries = [...ring(position(depot), spec(w, depot).width, spec(w, depot).height)]
     .filter(
       (at) =>
@@ -683,8 +689,8 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
       return distanceSquared(a, p) - distanceSquared(b, p)
     })
   const paths =
-    s.blocked >= 3 && !chrono
-      ? connectedTo(surface(w), def.movement, [p], busy instanceof Set ? busy : new Set(busy))
+    entries.length && s.blocked >= 3 && !chrono
+      ? connectedTo(surface(w), def.movement, [p], (key) => busy.has(key))
       : null
   const destination = paths ? entries.find(paths) : entries[0]
   if (!destination) {
@@ -907,6 +913,7 @@ function harvest(
   // next harvest attempt clears it without paying a phantom bale.
   if (!field.amount) {
     delete fields[key]
+    depositsChanged(fields, key)
     m.target = null
     if (manager) {
       delete m.phase
@@ -942,6 +949,7 @@ function harvest(
     delete fields[key]
     m.target = null
   }
+  depositsChanged(fields, key)
   if (!s.partialLoad && s.cargo >= Math.max(1, d.storage)) {
     if (rules.timing) {
       // A full vehicle completes its final animation, then advances the
@@ -983,7 +991,7 @@ function workforce(w: GameWorld, e: Actor, search: DepositSearch) {
         Math.ceil(w.tick / mine.managerRate) * mine.managerRate + (w.tick ? 1 : 2) * mine.managerRate
     if (s.workAt > w.tick || w.tick % mine.managerRate) return
   }
-  const workers = [...w.entities()].filter((u) => u.type === d.worker && service(u).factory === e.id)
+  const workers = w.roster().filter((u) => u.type === d.worker && service(u).factory === e.id)
   // Each lost worker has an independent deadline. Packing preserves the
   // deadlines without counting workers recalled into the mine as losses.
   const pending = (s.replacements ?? []).filter((due) => due > w.tick)
@@ -1048,17 +1056,24 @@ export function economy(w: GameWorld) {
   fieldGrowth(w)
   const search = DepositSearch.forPhase(w)
   const reserved = new Map<number, number>()
-  for (const e of w.entities()) {
-    const m = service(e).mission
-    if (m?.kind === 'gather' && !m.returning && m.target) reserveOre(w, reserved, e, m.target)
-  }
-  for (const e of w.entities()) {
-    if (!e.owner || service(e).lift) continue
+  const miners: Actor[] = []
+  for (const e of w.roster()) {
     const s = service(e),
       m = s.mission
-    if (spec(w, e).worker) workforce(w, e, search)
-    if (!w.get(e.id)) continue
-    if (tagged(w.rules, e.type, 'worker') && s.factory) {
+    if (m?.kind === 'gather' || s.factory || spec(w, e).worker) miners.push(e)
+    if (m?.kind === 'gather' && !m.returning && m.target) reserveOre(w, reserved, e, m.target)
+  }
+  // Packing a mine replaces it and can reassign existing workers.
+  // New workers begin on the next tick, just as in a world iteration.
+  for (const e of miners) {
+    if (!w.get(e.id) || !e.owner || service(e).lift) continue
+    const s = service(e),
+      m = s.mission
+    if (spec(w, e).worker) {
+      workforce(w, e, search)
+      if (!w.get(e.id)) continue
+    }
+    if (s.factory && tagged(w.rules, e.type, 'worker')) {
       const master = w.get(s.factory)
       if (!master || master.owner !== e.owner) {
         s.mission = null
@@ -1145,7 +1160,53 @@ export function economy(w: GameWorld) {
   }
 }
 
-export function approach(w: GameWorld, e: Actor, target: Actor, entering = false, waiting = false) {
+// Selecting a waypoint leaves positions unchanged until locomotion.
+// Disembarking, boarding and deployment can change the footprint sooner.
+export class ApproachTraffic {
+  private roster: readonly Actor[] | undefined
+  private readonly areas = new Map<string, ReturnType<typeof approachRegions>>()
+  private ground: Occupants | undefined
+  private air: Occupants | undefined
+  invalidate() {
+    this.roster = undefined
+  }
+  excluding(w: GameWorld, e: Actor) {
+    const roster = w.roster()
+    if (this.roster !== roster) {
+      this.roster = roster
+      this.air = this.ground = undefined
+      this.areas.clear()
+    }
+    const movement = w.rules.units[e.type]!.movement
+    const cells =
+      movement === 'air' ? (this.air ??= new Occupants(w, true)) : (this.ground ??= new Occupants(w))
+    const busy = cells.excluding(e.id)
+    const connected = (p: Point) => {
+      // Opening a single origin is enough only for a sole, one-cell
+      // occupant. Keep the full search for overlapping arrivals and cliffs.
+      const d = spec(w, e)
+      if (d.width === 1 && d.height === 1 && !busy.has(pointKey(w, p))) {
+        let area = this.areas.get(movement)
+        if (area === undefined) {
+          area = approachRegions(surface(w), movement, cells.keys())
+          this.areas.set(movement, area)
+        }
+        if (area) return area(p)
+      }
+      return connectedTo(surface(w), movement, [p], busy.has)
+    }
+    return { has: busy.has, connected }
+  }
+}
+
+export function approach(
+  w: GameWorld,
+  e: Actor,
+  target: Actor,
+  entering = false,
+  waiting = false,
+  traffic?: ApproachTraffic,
+) {
   const s = service(e),
     order = e.parts.order
   if (
@@ -1155,7 +1216,20 @@ export function approach(w: GameWorld, e: Actor, target: Actor, entering = false
   )
     return
   const d = spec(w, target),
-    busy = occupiedCells(w, e.id, w.rules.units[e.type]!.movement === 'air'),
+    origin = pointKey(w, position(target)),
+    width = w.rules.map.width,
+    air = w.rules.units[e.type]!.movement === 'air',
+    shared = traffic?.excluding(w, e),
+    busy =
+      shared ??
+      occupiedCells(
+        w,
+        e.id,
+        air,
+        s.blocked >= 3
+          ? undefined
+          : { first: origin - width - 1, last: origin + width * d.height + d.width },
+      ),
     p = position(e)
   const cells = [...ring(position(target), d.width, d.height)].filter(
     (c) => terrainSpeed(surface(w), w.rules.units[e.type]!.movement, c) && !busy.has(pointKey(w, c)),
@@ -1177,7 +1251,10 @@ export function approach(w: GameWorld, e: Actor, target: Actor, entering = false
     )
   } else cells.sort((a, b) => distanceSquared(a, p) - distanceSquared(b, p))
   const valid =
-    s.blocked >= 3 ? connectedTo(surface(w), w.rules.units[e.type]!.movement, [p], busy) : undefined
+    s.blocked >= 3 && cells.length
+      ? (shared?.connected(p) ??
+        connectedTo(surface(w), w.rules.units[e.type]!.movement, [p], (k) => busy.has(k)))
+      : undefined
   const next = valid ? cells.find(valid) : cells[0]
   if (next) navigate(e, next)
   else if (s.blocked >= 3) s.blocked++

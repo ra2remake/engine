@@ -10,6 +10,9 @@ import type {
 } from '../contracts/protocol.js'
 
 const noCommands: readonly Command[] = Object.freeze([])
+export interface LocalInput extends InputPort {
+  submitMany(intents: readonly PlayerIntent[]): void
+}
 // The trusted queue is owned by the session. Players get only a closure with
 // their assigned identity and never get to choose their own sequence numbers.
 export class LocalQueue implements BatchSource {
@@ -33,19 +36,28 @@ export class LocalQueue implements BatchSource {
     }
   }
 
-  bind(playerId: number): InputPort {
+  bind(playerId: number): LocalInput {
     check(this.#issued.has(playerId), 'UNKNOWN_PLAYER')
+    const command = (intent: PlayerIntent, sequence: number): Command => ({
+      playerId,
+      sequence,
+      tick: this.#nextTick,
+      type: intent.type,
+      payload: intent.payload,
+    })
     return Object.freeze({
       submit: (intent: PlayerIntent) => {
         const sequence = this.#issued.get(playerId)! + 1
-        this.receive({
-          playerId,
-          sequence,
-          tick: this.#nextTick,
-          type: intent.type,
-          payload: intent.payload,
-        })
+        this.receive(command(intent, sequence))
         return sequence
+      },
+      submitMany: (intents: readonly PlayerIntent[]) => {
+        // Check capacity and validate every payload before reserving a single
+        // sequence number. receive() recognizes these exact sealed copies.
+        check(this.#size + intents.length <= MAX_BATCH_COMMANDS, 'BATCH_LIMIT')
+        const first = this.#issued.get(playerId)! + 1
+        const batch = Array.from(intents, (intent, i) => sealCommand(command(intent, first + i)))
+        for (const item of batch) this.receive(item)
       },
     })
   }

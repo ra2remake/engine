@@ -8,6 +8,7 @@ import {
   findExit,
   level,
   occupiedCells,
+  Occupants,
   pointKey,
   ring,
   service,
@@ -164,8 +165,37 @@ function clearDoor(w: GameWorld, origin: Point, box: Size, out: Point, owner: nu
   return moving || orders.length > 0
 }
 
+// Stuck queues retry together, often testing many doors on the same tick.
+// Record the only occupant, or zero for terrain, reservations and overlaps.
+// A factory may ignore its own footprint but never a unit on its ramp.
+export class ProductionTraffic {
+  private cells: Occupants | undefined
+  invalidate() {
+    this.cells = undefined
+  }
+  excluding(w: GameWorld, factory: number) {
+    if (!this.cells) {
+      const cells = new Occupants(w)
+      for (const e of w.roster()) {
+        if (w.rules.units[e.type]!.movement === 'air') continue
+        const p = e.parts.motor.next
+        if (p) cells.reserve(pointKey(w, p))
+        const departure = e.parts.service?.mission
+        if (departure?.kind === 'exit') cells.reserve(pointKey(w, departure.target))
+      }
+      this.cells = cells
+    }
+    return this.cells.excluding(factory)
+  }
+}
+
 // Check the whole ramp and the first exterior cell before materialising a unit.
-function release(w: GameWorld, factory: ReadActor, type: string): Door | 'clearing' | undefined {
+function release(
+  w: GameWorld,
+  factory: ReadActor,
+  type: string,
+  phase: ProductionTraffic,
+): Door | 'clearing' | undefined {
   if ((factory.parts.service!.gate?.end ?? 0) > w.tick) return
   const box = spec(w, factory),
     origin = position(factory),
@@ -180,14 +210,7 @@ function release(w: GameWorld, factory: ReadActor, type: string): Door | 'cleari
   const inside = (p: Point) =>
     p.x >= origin.x && p.x < origin.x + box.width && p.y >= origin.y && p.y < origin.y + box.height
   const at = { x: origin.x + door.x, y: origin.y + door.y }
-  const traffic = occupiedCells(w, factory.id)
-  for (const e of w.entities()) {
-    if (w.rules.units[e.type]!.movement === 'air') continue
-    const p = e.parts.motor.next
-    if (p) traffic.add(pointKey(w, p))
-    const departure = e.parts.service?.mission
-    if (departure?.kind === 'exit') traffic.add(pointKey(w, departure.target))
-  }
+  const traffic = phase.excluding(w, factory.id)
   const allowed = (p: Point) => !!terrainSpeed(surface(w), speed, p) && !traffic.has(pointKey(w, p))
   const ahead = (p: Point) => ({ x: p.x + door.dx, y: p.y + door.dy })
   const ramp = unit.group === 'vehicle' && driveable(origin, box, at)
@@ -233,13 +256,15 @@ function release(w: GameWorld, factory: ReadActor, type: string): Door | 'cleari
       if (terrainSpeed(surface(w), speed, out) && clearDoor(w, origin, box, out, factory.owner))
         return 'clearing'
       if (
-        [...w.entities()].some(
-          (u) =>
-            w.rules.units[u.type]!.speed &&
-            w.rules.units[u.type]!.movement !== 'air' &&
-            same(position(u), out) &&
-            !service(u).lift,
-        )
+        w
+          .roster()
+          .some(
+            (u) =>
+              w.rules.units[u.type]!.speed &&
+              w.rules.units[u.type]!.movement !== 'air' &&
+              same(position(u), out) &&
+              !service(u).lift,
+          )
       )
         return
       // A solid obstruction may close the middle of a wide gate. The
@@ -282,7 +307,7 @@ function clearance(
   origin: Point,
   box: { width: number; height: number },
   speed: string,
-  avoid?: ReadonlySet<number>,
+  avoid?: Pick<ReadonlySet<number>, 'has'>,
 ) {
   const blocked = occupiedCells(w)
   for (const cell of footprint(origin, box)) blocked.add(pointKey(w, cell))
@@ -302,8 +327,9 @@ function clearance(
       .sort((a, b) => score(b) - score(a))[0] ?? null
   )
 }
-export function deliver(w: GameWorld, factory: ReadActor, type: string) {
-  const door = release(w, factory, type)
+export function deliver(w: GameWorld, factory: ReadActor, type: string, phase = new ProductionTraffic()) {
+  const door = release(w, factory, type, phase)
+  if (door) phase.invalidate()
   if (!door || door === 'clearing') return door
   const e = emitUnit(w, factory.owner, type, door.spawn)
   const s = service(e)

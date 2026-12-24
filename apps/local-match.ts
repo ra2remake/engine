@@ -1,20 +1,20 @@
 import { validateLock } from '../packages/content/index.js'
 import type { Pack } from '../packages/content/index.js'
-import { check, digest, integer } from '../packages/contracts/data.js'
+import { check, integer } from '../packages/contracts/data.js'
 import type { Json } from '../packages/contracts/data.js'
-import type { FrameResult, PlayerIntent } from '../packages/contracts/protocol.js'
+import type { FrameResult, InputPort, PlayerIntent } from '../packages/contracts/protocol.js'
 import { sparseStream } from '../packages/input/replay.js'
 import { briefing } from './briefing.js'
 import { scenario } from './play.js'
 import type { Match } from './play.js'
-import { openRecord, writeRecord } from './records.js'
+import { MAX_FILE_BYTES, openRecord, writeRecord } from './records.js'
 import type { Archive, Launch, Mark, Snapshot } from './records.js'
 export { describe, readRecord, resolveRecord, MAX_FILE_BYTES } from './records.js'
 export type { Archive, Launch } from './records.js'
 
 type Seat = ReturnType<Match['openSeat']>
 export interface BotSeat {
-  input: Seat['input']
+  input: InputPort
   output: Pick<Seat['output'], 'query'>
 }
 export interface BotPlugin {
@@ -81,7 +81,19 @@ export function localMatch(
     return players.map((p) => session.observe('replay:' + p, p))
   }
   const seats = film ? [] : players.map((p) => match.openSeat('battle:' + p, p))
+  function writable(player: number) {
+    const i = players.indexOf(player)
+    if (
+      !seats[i] ||
+      film ||
+      match.ended ||
+      (network ? strategies[i] !== 'manual' : auto || (createBot && player !== players[humanIndex]))
+    )
+      return
+    return seats[i].input
+  }
   let allVision: ReturnType<Match['observe']> | undefined
+  let closed = false
   let outputs = film ? observers(match) : seats.map((s) => s.output)
   if (!film && !createBot)
     check(!auto && strategies.every((id) => id === 'manual'), 'CONTROLLER_REQUIRED')
@@ -95,7 +107,7 @@ export function localMatch(
         if (save) bot.restore(save.brains[i]!)
         return bot
       })
-  if (!film) match.startRecording()
+  if (!film) match.startRecording(MAX_FILE_BYTES)
   const checks: Mark[] = []
   const cache = new Map<number, { at: Snapshot; notes: Json }>()
   const reference = film
@@ -128,12 +140,15 @@ export function localMatch(
   }
   verify()
   const finished = () => match.ended || match.nextTick === film?.end
+  const prepared = new Map<number, ReturnType<Seat['output']['query']>>()
   function advance(count = 1) {
     check(!fault, 'REPLAY_HALTED')
     integer(count, 'ticks', 0, 10000000)
     const target = match.nextTick + count
+    if (count && prepared.size) prepared.clear()
     while (!finished() && match.nextTick < target) {
       const tick = match.nextTick
+      let upcoming: number[] | undefined
       let stop = Math.min(target, tick + 10000)
       if (film) stop = Math.min(stop, reference[cursor]!.tick)
       else {
@@ -142,7 +157,9 @@ export function localMatch(
           const bot = bots[i]
           if (!bot) continue
           if (tick % bot.cadence === 0) bot.step(tick)
-          stop = Math.min(stop, tick + bot.cadence - (tick % bot.cadence))
+          const next = tick + bot.cadence - (tick % bot.cadence)
+          stop = Math.min(stop, next)
+          if (count === 1 && next === target && bot.cadence > 1) (upcoming ??= []).push(i)
         }
         stop = Math.min(stop, tick + interval - ((tick - first) % interval))
       }
@@ -150,6 +167,12 @@ export function localMatch(
       if (film) verify()
       else if ((match.nextTick - first) % interval === 0)
         checks.push({ tick: match.nextTick, hash: match.stateHash() })
+      // In live play, finish the observation for an upcoming turn on
+      // the commit that produced it. This separates the view cost from
+      // decision spikes without stepping controllers or sending inputs
+      // early. Bulk simulation and replay need no extra scheduling.
+      if (upcoming && !finished())
+        for (const i of upcoming) prepared.set(players[i]!, outputs[i]!.query())
     }
   }
   return Object.freeze({
@@ -180,23 +203,25 @@ export function localMatch(
     overview() {
       return (allVision ??= match.observe('overview', players[0]!, ['state', 'events'], true))
     },
+    chart(player: number) {
+      check(!closed, 'REVOKED')
+      return prepared.get(player) ?? match.chart(player)
+    },
     observe(player: number) {
       const port = outputs[players.indexOf(player)]
       check(port, 'UNKNOWN_PLAYER')
       return port
     },
     send(player: number, intent: PlayerIntent) {
-      const seat = seats[players.indexOf(player)]
-      if (
-        !seat ||
-        film ||
-        match.ended ||
-        (network
-          ? strategies[players.indexOf(player)] !== 'manual'
-          : auto || (createBot && player !== players[humanIndex]))
-      )
-        return false
-      seat.input.submit(intent)
+      const input = writable(player)
+      if (!input) return false
+      input.submit(intent)
+      return true
+    },
+    sendBatch(player: number, intents: readonly PlayerIntent[]) {
+      const input = writable(player)
+      if (!input) return false
+      input.submitMany(intents)
       return true
     },
     advance,
@@ -208,7 +233,6 @@ export function localMatch(
         launch,
         lock,
         snapshot,
-        startHash: digest(snapshot),
         end: match.nextTick,
         auto,
         bots: strategies,
@@ -227,7 +251,6 @@ export function localMatch(
         launch,
         lock,
         snapshot: start,
-        startHash: digest(start),
         end: endTickExclusive,
         auto,
         bots: strategies,
@@ -280,6 +303,8 @@ export function localMatch(
       return outputs.map((p) => p.query().info)
     },
     close() {
+      closed = true
+      prepared.clear()
       cache.clear()
       match.close()
     },

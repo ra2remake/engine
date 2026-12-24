@@ -1,8 +1,9 @@
+import type { CellMask } from './cell-mask.js'
 import { infantryDoor } from './foundation.js'
 import { mayCollect } from './crates.js'
 import { routeKey } from './layers.js'
 import { chronoRecovery } from './timing.js'
-import type { Obstacles } from './path.js'
+import { paddedKey, type Obstacles } from './path.js'
 import { driveable, repairBay, mineDoor } from './foundation.js'
 import { allied } from './model.js'
 import type { GameWorld, Actor, Point } from './model.js'
@@ -11,7 +12,10 @@ import {
   surface,
   landedEmplacement,
   brokenDeck,
-  collapsed,
+  groundMask,
+  facilities,
+  hasFoundation,
+  intactObstacle,
   footprint,
   pointKey,
   service,
@@ -22,6 +26,52 @@ import {
 import { injure, effect } from './combat.js'
 
 const slots = [2, 4, 3]
+function driveway(p: Point, d: ReturnType<typeof spec>, at: Point, bay: Point | null, mine: boolean) {
+  return (
+    (mine && mineDoor(p, d, at)) ||
+    (bay && (driveable(p, d, at) || same(bay, at))) ||
+    (d.exit && infantryDoor(d)) ||
+    (d.exit && d.producers.includes('vehicle') && driveable(p, d, at))
+  )
+}
+
+// Single surface cell query for unloading. Match Occupation.ground without
+// building a movement table, claim lists or infantry slots for the whole map.
+export function groundOccupied(w: GameWorld, at: Point) {
+  const key = pointKey(w, at)
+  if (
+    intactObstacle(w, key) ||
+    (w.globals.economy!.bridgeDamage[key]! >= w.rules.strategy!.bridgeStrength &&
+      !w.rules.map.match?.underDeck?.[key])
+  )
+    return true
+  for (const e of w.roster()) {
+    const p = position(e)
+    if (
+      p.x > at.x ||
+      p.y > at.y ||
+      e.parts.missile ||
+      service(e).lift ||
+      service(e).mineRestUntil !== undefined
+    )
+      continue
+    if (w.rules.units[e.type]!.movement === 'air') {
+      if (same(p, at) && landedEmplacement(w.rules, e)) return true
+      continue
+    }
+    const d = spec(w, e)
+    if (d.group === 'infantry' || d.group === 'vehicle' || d.group === 'naval') {
+      if (!p.under && same(p, at)) return true
+      continue
+    }
+    if (at.x >= p.x + d.width || at.y >= p.y + d.height) continue
+    if (!driveable(p, d, at)) return true
+    const bay = tagged(w.rules, e.type, 'depot') ? repairBay(p, d) : null
+    if (driveway(p, d, at, bay, !!d.worker && !!w.rules.strategy?.timing?.slaveMiner)) return true
+  }
+  return false
+}
+
 export function crushable(w: GameWorld, vehicle: Actor, other: Actor) {
   if ((service(other).droppingUntil ?? 0) > w.tick) return false
   if (allied(w.rules, other.owner, vehicle.owner) || service(other).shieldUntil > w.tick) return false
@@ -34,18 +84,99 @@ export function crushable(w: GameWorld, vehicle: Actor, other: Actor) {
     !tagged(w.rules, other.type, 'omnicrusher')
   )
 }
+// Structure entrances are immutable until the actual site list changes.
+// A unit spawning elsewhere should not require rebuilding every factory.
+// Compare positions and active membership, not just ids or roster identity.
+function present(e: Actor) {
+  return !e.parts.missile && !service(e).lift && service(e).mineRestUntil === undefined
+}
+function layout(w: GameWorld, sites: readonly Actor[]) {
+  const aprons = new Set<number>(),
+    depots = new Set<number>(),
+    driveways = new Map<number, number>()
+  const entries: { id: number; type: string; x: number; y: number }[] = []
+  const cells: number[] = []
+  for (const e of sites) {
+    if (!present(e)) continue
+    const p = position(e),
+      d = spec(w, e)
+    const bay = tagged(w.rules, e.type, 'depot') ? repairBay(p, d) : null
+    const mine = !!d.worker && !!w.rules.strategy?.timing?.slaveMiner
+    if (bay) depots.add(e.id)
+    for (const at of footprint(p, d)) {
+      const k = pointKey(w, at)
+      if (driveway(p, d, at, bay, mine)) driveways.set(k, e.id)
+      else if (driveable(p, d, at)) {
+        aprons.add(k)
+        continue
+      }
+      cells.push(k)
+    }
+    entries.push({ id: e.id, type: e.type, x: p.x, y: p.y })
+  }
+  return { aprons, depots, driveways, entries, cells }
+}
+const layouts = new WeakMap<GameWorld, ReturnType<typeof layout>>()
+function foundationLayout(w: GameWorld, roster: readonly Actor[]) {
+  // A worker docking query can pass just a small part of the map.
+  if (roster !== w.roster() || !Object.isFrozen(w.rules))
+    return layout(
+      w,
+      roster.filter((e) => hasFoundation(w, e)),
+    )
+  const sites = facilities(w).foundations
+  const before = layouts.get(w)
+  if (before) {
+    let i = 0
+    for (const e of sites) {
+      if (!present(e)) continue
+      const item = before.entries[i++],
+        p = position(e)
+      if (!item || item.id !== e.id || item.type !== e.type || item.x !== p.x || item.y !== p.y) {
+        i = -1
+        break
+      }
+    }
+    if (i === before.entries.length) return before
+  }
+  const next = layout(w, sites)
+  layouts.set(w, next)
+  return next
+}
 // This table exists only for the movement phase. Ground and aircraft layers
 // are independent; the next mover sees reservations made by earlier actors.
 export class Occupation {
   // Vehicles can use an apron. Infantry still reserve their three
   // subcells only on normal terrain, outside every foundation.
-  readonly aprons = new Set<number>()
+  readonly aprons: ReadonlySet<number>
   // Ground cells inside driveways are closed to through traffic. A
   // particular exit/service order grants access to just its host's cells.
-  private readonly driveways = new Map<number, number>()
-  private readonly depots = new Set<number>()
-  readonly ground: Set<number>
+  private readonly driveways: ReadonlyMap<number, number>
+  private readonly depots: ReadonlySet<number>
+  readonly ground: CellMask
   readonly gaps: readonly number[]
+  // On a long search nearly every queried cell is empty. Share one
+  // conservative bitset across the movers in this phase. Additions are
+  // immediate. A stale bit after a removal just triggers the exact test
+  // for slots, crushing, driveways and the individual unit's permissions.
+  private occupiedBits?: Uint32Array
+  private markOccupied(key: number) {
+    const k = paddedKey(this.w.rules.map.width, key)
+    this.occupiedBits![k >>> 5]! |= 1 << (k & 31)
+  }
+  private candidates(boxes: object | undefined) {
+    if (!this.occupiedBits) {
+      const { width, height } = this.w.rules.map
+      this.occupiedBits = this.ground.padded(width, height)
+      for (const key of this.aprons) this.markOccupied(key)
+    }
+    if (boxes) for (const key in boxes) this.markOccupied(Number(key))
+    return this.occupiedBits
+  }
+  private occupy(key: number) {
+    this.ground.add(key)
+    if (this.occupiedBits) this.markOccupied(key)
+  }
   private heights?: Map<number, number>
   // Build this only when a jumpjet needs the clearance under its course.
   roof(x: number, y: number) {
@@ -53,7 +184,7 @@ export class Occupation {
     if (x < 0 || x >= width || y < 0 || y >= this.w.rules.map.height) return 0
     if (!this.heights) {
       this.heights = new Map()
-      for (const a of this.w.entities()) {
+      for (const a of this.w.roster()) {
         const d = spec(this.w, a)
         if (!d.roofHeight) continue
         for (const cell of footprint(position(a), d))
@@ -64,6 +195,10 @@ export class Occupation {
   }
   readonly air = new Set<number>()
   readonly small = new Map<number, Actor[]>()
+  // Ordinary attack-movers of the same owner and type have identical
+  // reservation rules until somebody moves. Never share a private exit,
+  // service bay or worker's gate.
+  private readonly groups = new Map<string, object>()
   // Keep an approach cell through the whole pivot and drive, even
   // before motor.next is set. Already moving vehicles go first.
   private readonly claims = new Map<number, Actor>()
@@ -79,50 +214,30 @@ export class Occupation {
     this.claims.set(key, e)
     return true
   }
-  constructor(readonly w: GameWorld) {
+  constructor(
+    readonly w: GameWorld,
+    roster = w.roster(),
+  ) {
     const gaps = brokenDeck(w)
     this.gaps = gaps.filter((k) => !w.rules.map.match?.underDeck?.[k])
-    this.ground = collapsed(w, gaps)
-    for (const e of w.entities()) {
+    this.ground = groundMask(w, gaps)
+    const base = foundationLayout(w, roster)
+    this.aprons = base.aprons
+    this.driveways = base.driveways
+    this.depots = base.depots
+    for (const k of base.cells) this.ground.add(k)
+    for (const e of roster) {
       const p = position(e),
         d = spec(w, e)
-      if (e.parts.missile || service(e).lift || service(e).mineRestUntil !== undefined) continue
+      if (!present(e)) continue
       if (w.rules.units[e.type]!.movement === 'air') {
         this.air.add(pointKey(w, p))
-        if (landedEmplacement(w.rules, e)) this.ground.add(pointKey(w, p))
+        if (landedEmplacement(w.rules, e)) this.occupy(pointKey(w, p))
         continue
       }
       const next = e.parts.motor.next
       if (next) this.claim(e, routeKey(w.rules.map.width, w.rules.map.height, next))
       if (d.group === 'infantry' || d.group === 'vehicle' || d.group === 'naval') this.put(e, p)
-      else {
-        const bay = tagged(w.rules, e.type, 'depot') ? repairBay(p, d) : null
-        // Fully solid foundations have no special movement slots. Write
-        // their cells in footprint order without allocating a point per tile.
-        const mine = !!d.worker && !!w.rules.strategy?.timing?.slaveMiner
-        if (!bay && !d.exit && !mine && d.solidRows === d.width) {
-          const width = w.rules.map.width
-          for (let y = p.y; y < p.y + d.height; y++) {
-            const first = y * width + p.x
-            for (let k = first; k < first + d.width; k++) this.ground.add(k)
-          }
-          continue
-        }
-        if (bay) this.depots.add(e.id)
-        for (const at of footprint(p, d)) {
-          if (
-            (mine && mineDoor(p, d, at)) ||
-            (bay && (driveable(p, d, at) || same(bay, at))) ||
-            (d.exit && infantryDoor(d)) ||
-            (d.exit && d.producers.includes('vehicle') && driveable(p, d, at))
-          ) {
-            const k = pointKey(w, at)
-            this.driveways.set(k, e.id)
-            this.ground.add(k)
-          } else if (driveable(p, d, at)) this.aprons.add(pointKey(w, at))
-          else this.ground.add(pointKey(w, at))
-        }
-      }
     }
   }
   // A death animation may finish after a vehicle or another infantryman
@@ -141,20 +256,28 @@ export class Occupation {
     return this.infantrySlot(p, preferred)
   }
   put(e: Actor, p: Point) {
+    if (this.groups.size) this.groups.clear()
     const key = routeKey(this.w.rules.map.width, this.w.rules.map.height, p),
       list = this.small.get(key)
     // Most occupied cells hold one unit. Do not allocate a growable
     // backing store for every such cell at the start of every tick.
     if (list) list.push(e)
     else this.small.set(key, [e])
-    this.ground.add(key)
+    this.occupy(key)
   }
   // If two moving vehicles repeatedly replan into each other's next cell
   // only the lower priority one yields. Stable IDs break the symmetry.
   yieldTo(e: Actor, key: number) {
     return this.small.get(key)?.some((other) => other.id < e.id && other.parts.order.kind === 'move')
   }
-  obstacles(e: Actor): Obstacles {
+  // A cached stride often crosses only empty terrain. Any possible
+  // reservation still goes through the mover-specific checks below.
+  vacant(key: number, air: boolean) {
+    return air
+      ? !this.air.has(key)
+      : !this.ground.has(key) && !this.aprons.has(key) && !this.w.globals.economy!.crates[key]
+  }
+  obstacles(e: Actor, formation = false): Obstacles {
     const w = this.w
     if (w.rules.units[e.type]!.movement === 'air') return this.air
     const infantry = spec(w, e).group === 'infantry',
@@ -214,7 +337,16 @@ export class Occupation {
       host && spec(w, host).worker === e.type && spec(w, host).width === 2 && spec(w, host).height === 2
         ? pointKey(w, position(host))
         : -1
+    let group: object | undefined
+    if ((formation || s.mission?.kind === 'advance') && !leaving && !entering && !mine) {
+      const key = e.owner + ':' + e.type
+      group = this.groups.get(key)
+      if (!group) this.groups.set(key, (group = {}))
+    }
     return {
+      group,
+      candidates: () => this.candidates(boxes),
+      preferLookup: ground.size > 1024,
       ...(west >= 0 ? { permitCorner: (k: number) => k === west || k === west + w.rules.map.width } : {}),
       has: blocked,
       *[Symbol.iterator]() {
@@ -253,6 +385,7 @@ export class Occupation {
     return available(preferred) ? preferred : (slots.find(available) ?? preferred)
   }
   move(e: Actor, next: Point) {
+    this.groups.clear()
     const w = this.w,
       p = position(e),
       { width, height } = w.rules.map,
@@ -287,8 +420,45 @@ export class Occupation {
           : (slots.find((n) => !survivors.some((a) => service(a).subcell === n)) ?? 2)
     }
     if (d.group === 'infantry' || d.group === 'vehicle') this.put(e, next)
-    else this.ground.add(key)
+    else this.occupy(key)
     e.parts.position = next
+  }
+}
+
+// A returning worker usually needs just a handful of cells around its
+// mine. Include any foundation crossing the edge, as well as the worker's
+// own tile (which determines exit permissions). Fall back to the entire
+// table on the first query outside this rectangle. Neither table survives
+// this docking decision, so a later worker always sees the current slots.
+export function dockingObstacles(w: GameWorld, worker: Actor, mine: Actor) {
+  const roster = w.roster()
+  if (roster.length < 128) return new Occupation(w).obstacles(worker)
+  const from = position(worker),
+    to = position(mine),
+    d = spec(w, mine)
+  const left = Math.min(from.x, to.x) - 4,
+    top = Math.min(from.y, to.y) - 4,
+    right = Math.max(from.x, to.x + d.width - 1) + 4,
+    bottom = Math.max(from.y, to.y + d.height - 1) + 4
+  const local = roster.filter((e) => {
+    const at = position(e)
+    if (at.x > right || at.y > bottom) return false
+    if (at.x >= left && at.y >= top) return true
+    const shape = spec(w, e)
+    return at.x + shape.width > left && at.y + shape.height > top
+  })
+  const near = new Occupation(w, local).obstacles(worker)
+  const { width, height } = w.rules.map
+  let full: Obstacles | undefined
+  return {
+    has(key: number) {
+      if (full) return full.has(key)
+      const x = key % width,
+        y = Math.floor(key / width) % height
+      if (x >= left && x <= right && y >= top && y <= bottom) return near.has(key)
+      full = new Occupation(w).obstacles(worker)
+      return full.has(key)
+    },
   }
 }
 

@@ -1,4 +1,6 @@
 import { direction } from './angles.js'
+import { depositRevision } from './deposits.js'
+import { surveys, updateSurvey, type Survey } from './survey.js'
 import { planeBank, deploymentFrame } from './flight.js'
 import { chargers } from './interaction.js'
 import { careProvider, lanes } from './strategy.js'
@@ -10,12 +12,11 @@ import { observedTravel } from './travel.js'
 export { observedTravel } from './travel.js'
 import { sensorContact } from './detection.js'
 import { submerged, disguise, concealed } from './disguise.js'
-import { unitLane } from './foundation.js'
+import { building, unitLane } from './foundation.js'
 import { allied } from './model.js'
 import type { House, Field, Mission, BuildJob, Lane } from './strategy.js'
 import { Vicinity } from './spatial.js'
-import type { Network } from './base.js'
-import { exploredCell, SightMask, sightSources } from './visibility.js'
+import { exploredArea, exploredCell, SightMask, sightSources, directSight } from './visibility.js'
 import { catalogue } from './catalogue.js'
 import {
   landedEmplacement,
@@ -33,7 +34,7 @@ import type { DeepReadonly } from '../../packages/contracts/data.js'
 import { check, freeze } from '../../packages/contracts/data.js'
 import type { FrameResult, Outcome } from '../../packages/contracts/protocol.js'
 import type { WorldState } from '../../packages/simulation/world.js'
-import type { Projection } from '../../packages/output/index.js'
+import { sameData, type Projection, type View } from '../../packages/output/index.js'
 import { CELL, distanceSquared, position, stage } from './model.js'
 import { levelAt } from './radiation.js'
 import type { Order, Point, Rules, Tactics, ReadActor } from './model.js'
@@ -224,6 +225,17 @@ export interface WitnessedUnit {
   airborne: boolean
   deployed?: true
 }
+// A local camera remembers scouting for seats it isn't displaying. It
+// needs the same filtered terrain and building silhouettes, but no unit
+// animation, production catalogue, event stream or private missions.
+export type ChartRow = Pick<Row, 'id' | 'owner' | 'type' | 'x' | 'y' | 'hp' | 'maxHp'> & {
+  own?: true | NonNullable<Row['own']>
+}
+type ChartEconomy = Pick<
+  EconomyView,
+  'fields' | 'blind' | 'satellite' | 'temporary' | 'shroudedAt' | 'breached' | 'bridgeDamage'
+>
+export type Chart = View<ChartRow, Pick<Info, 'player' | 'visible'> & { economy?: ChartEconomy }>
 export type Signal =
   | {
       type:
@@ -288,45 +300,52 @@ export type Signal =
     }
 
 type State = DeepReadonly<WorldState<Tactics>>
-// All satellites see the same underlying mineral field. Keep at most
-// one detached survey and verify its ordered scalar values on each read.
-// Jamming is applied independently below, before any fields are published.
-function surveys() {
-  let last: Field[] | undefined
-  return (deposits: DeepReadonly<Record<number, Field>>) => {
-    const fields = Object.values(deposits)
-    const same = (field: Readonly<Field>, i: number) => {
-      const old = last?.[i]
-      return (
-        old &&
-        old.x === field.x &&
-        old.y === field.y &&
-        old.amount === field.amount &&
-        old.kind === field.kind
-      )
-    }
-    if (last && last.length === fields.length && fields.every(same)) return last
-    const next = fields.map((field, i) => (same(field, i) ? last![i]! : Object.freeze({ ...field })))
-    Object.freeze(next)
-    last = next
-    return next
-  }
-}
 // Only data independent of observer identity may be shared here. The
 // adapter projects a single committed frame for several seats. The next
 // commit has a different immutable result even after a rewind. Never
 // retain a world entity (the simulation lends those only for this call).
 interface Publication {
-  frame: FrameResult
-  survey?: Field[]
+  frame: FrameResult | undefined
+  tick: number
+  source: WeakSet<State>
+  survey?: Survey
+  low: boolean[]
   publicRows: (Row | undefined)[]
+  silhouettes: (ChartRow | undefined)[]
   groups: Map<number, boolean>
+  reveals?: Map<number, Map<number, boolean>>
   facts: ReturnType<typeof frameFacts>
 }
 
+// Type flags come from the immutable briefing. A dynamic disguise, cloak
+// or change of owner is still checked on the actor in every publication.
+function chartType(rules: Rules, type: string) {
+  const product = rules.strategy!.products[type]!
+  const unit = rules.units[type]!
+  const { tags } = unit
+  const uniform = tags.includes('permanent-disguise'),
+    dive = tags.includes('dive')
+  return {
+    unit,
+    product,
+    dive,
+    worker: tags.includes('worker'),
+    robot: tags.includes('robot'),
+    submerged: tags.includes('submerged'),
+    care: careProvider(product, tags),
+    site: building(product) || uniform,
+    single: product.width * product.height === 1,
+    hidden:
+      uniform || dive || !!product.camouflageDelay || tags.includes('stealth') || tags.includes('camo'),
+    sensor:
+      !!product.psychicDetectionRadius || type === 'satellite' || product.provides.includes('satellite'),
+  } as const
+}
+type ChartType = ReturnType<typeof chartType>
+type ChartTypes = Map<string, ChartType>
 // Index only observer-independent facts, once per committed frame. Store
 // indices and scalar values, never a borrowed world entity or hidden row.
-function frameFacts(rules: Rules, s: State, shared = false) {
+function frameFacts(rules: Rules, s: State, shared = false, types: ChartTypes = new Map()) {
   // Only the absence of any concealment is observer independent.
   // Never cache whether an observer can see or identify a hidden unit.
   const ordinary =
@@ -334,6 +353,10 @@ function frameFacts(rules: Rules, s: State, shared = false) {
       ? new Uint8Array(s.entities.length)
       : undefined
   const repairingDocks = new Set<number>()
+  const sites: number[] = []
+  const owners: number[][] = []
+  const power: number[][] = []
+  const sensors: boolean[] = []
   const submerged: number[] = [],
     jammers: number[] = [],
     income: number[] = []
@@ -341,15 +364,32 @@ function frameFacts(rules: Rules, s: State, shared = false) {
   const links: { shooter: number; target: number; weapon: string; structural?: true; start?: number }[] =
     []
   const products = rules.strategy?.products
+  const profiles: ChartType[] = []
+  // Each seat usually rejects most of the roster. Keep the numeric anchor
+  // and immutable dimensions close together for those visibility checks.
+  const anchors = shared ? new Uint32Array(s.entities.length) : undefined
   for (let i = 0; i < s.entities.length; i++) {
     const e = s.entities[i]!,
       status = e.parts.service
+    if (shared && e.owner) (owners[e.owner] ??= []).push(i)
+    let type = types.get(e.type)
+    if (products && !type) types.set(e.type, (type = chartType(rules, e.type)))
+    if (type) profiles[i] = type
+    if (anchors) anchors[i] = cellKey(rules.map.width, position(e))
+    if (type && (type.site || status?.disguise)) sites.push(i)
     if (!status) continue
     const mission = status.mission
     if (mission?.kind === 'service') repairingDocks.add(mission.target)
-    if (products) {
-      const d = products[e.type]!
-      if (ordinary && !disguise(rules, e, s.nextTick) && !concealed(rules, e, s.nextTick)) ordinary[i] = 1
+    if (type) {
+      const d = type.product
+      if (shared && e.owner) {
+        // Foreign grids and charts need only power, satellite providers
+        // and psychic sensors. Do not count every tank in their factories.
+        const sensor = type.sensor || status.grant === 'satellite'
+        if (sensor) sensors[e.owner] = true
+        if (sensor || d.power || d.extraPower) (power[e.owner] ??= []).push(i)
+      }
+      if (ordinary && !type.hidden && !status.disguise && !status.cloak) ordinary[i] = 1
       if (
         e.owner &&
         d.income &&
@@ -365,7 +405,7 @@ function frameFacts(rules: Rules, s: State, shared = false) {
         status.frozenUntil <= s.nextTick
       )
         jammers.push(i)
-      if (rules.units[e.type]!.tags.includes('dive')) submerged.push(i)
+      if (type.dive) submerged.push(i)
     }
     if (
       status.structuralBeam &&
@@ -416,8 +456,34 @@ function frameFacts(rules: Rules, s: State, shared = false) {
         linked.add(source)
       }
   }
-  const sources = shared ? sightSources(rules, s.players, s.entities) : undefined
-  return { repairingDocks, submerged, jammers, income, links, linked, ordinary, sources }
+  const sources =
+    shared && !s.globals.economy?.exploration ? sightSources(rules, s.players, s.entities) : undefined
+  const bridges: [number, number][] = []
+  const breaches: number[] = []
+  const economy = s.globals.economy
+  if (economy && rules.strategy) {
+    for (const [key, damage] of Object.entries(economy.bridgeDamage)) bridges.push([Number(key), damage])
+    for (const [key, damage] of Object.entries(economy.wallDamage))
+      if (damage === rules.units[rules.map.match!.obstacles[Number(key)]!]!.hp) breaches.push(Number(key))
+  }
+  return {
+    bridges,
+    breaches,
+    repairingDocks,
+    submerged,
+    jammers,
+    income,
+    links,
+    linked,
+    ordinary,
+    sources,
+    sites,
+    owners,
+    power,
+    sensors,
+    profiles,
+    anchors,
+  }
 }
 // World snapshots are strictly ordered by id, and filtering preserves that
 // order. Sparse shots and beams need no extra full roster index per seat.
@@ -446,10 +512,51 @@ type Detail = NonNullable<Own['status']>
 type Covered<T, K extends keyof Children<T>> = Exclude<keyof Children<T>, K> extends never ? T : never
 // Jobs and missions are copied by value. No serialization or world
 // references on this hot path, even for mass advance orders.
-function ordersOf(queues: DeepReadonly<House['queues']>) {
+function sameJob(old: BuildJob, job: DeepReadonly<BuildJob>) {
+  // Waiting jobs typically have just the six required fields. A save
+  // validates product, price, payment and progress. Also check that the
+  // flags exist before inferring the shape from the number of keys.
+  if (
+    job.stuck !== undefined &&
+    job.paused !== undefined &&
+    Object.keys(job).length === 6 &&
+    Object.keys(old).length === 6
+  )
+    return (
+      old.type === job.type &&
+      old.cost === job.cost &&
+      old.paid === job.paid &&
+      old.work === job.work &&
+      old.stuck === job.stuck &&
+      old.paused === job.paused
+    )
+  return sameData(old, job)
+}
+function ordersOf(
+  queues: DeepReadonly<House['queues']>,
+  cache: WeakMap<readonly BuildJob[], BuildJob[]>,
+) {
   const result = {} as House['queues']
-  for (const lane of lanes)
-    result[lane] = queues[lane].map((job): Covered<BuildJob, never> => ({ ...job }))
+  for (const lane of lanes) {
+    const line = queues[lane]
+    if (line.length < 12) {
+      result[lane] = line.map((job): Covered<BuildJob, never> => ({ ...job }))
+      continue
+    }
+    // A queue may be paused, reordered or partially cancelled. Compare
+    // each job before sharing a detached, immutable value across frames.
+    const prior = cache.get(line)
+    const next: BuildJob[] = []
+    for (let i = 0; i < line.length; i++) {
+      const job = line[i]!
+      const old = prior?.[i]
+      if (old && sameJob(old, job)) next.push(old)
+      else next.push(Object.freeze<Covered<BuildJob, never>>({ ...job }))
+    }
+    Object.freeze(next)
+    cache.set(line, next)
+    result[lane] = next
+  }
   return result
 }
 function missionOf(mission: DeepReadonly<Mission>): Mission {
@@ -474,11 +581,79 @@ function missionOf(mission: DeepReadonly<Mission>): Mission {
       return { kind: mission.kind, target: mission.target }
   }
 }
-function sealRow(row: Row) {
+// Large bases contain many identical, stationary poses. Reuse only the
+// finished value, never the result of a visibility or capability check.
+// An extra field (including a new effect) always takes the full path.
+const emptyDetail: Detail = Object.freeze({
+  mission: null,
+  rally: null,
+  repairing: false,
+  cargo: 0,
+  value: 0,
+  ammo: 0,
+  charge: 0,
+  grant: '',
+  disabledUntil: 0,
+  xp: 0,
+})
+const detailSize = Object.keys(emptyDetail).length
+function emptyStatus(d: Detail) {
+  return (
+    d.mission === null &&
+    d.rally === null &&
+    d.repairing === false &&
+    d.cargo === 0 &&
+    d.value === 0 &&
+    d.ammo === 0 &&
+    d.charge === 0 &&
+    d.grant === '' &&
+    d.disabledUntil === 0 &&
+    d.xp === 0 &&
+    Object.keys(d).length === detailSize
+  )
+}
+function restingPose(c: Combat, poses: Combat[]) {
+  if (
+    c.parked ||
+    c.travel ||
+    c.rank ||
+    c.passengers ||
+    c.deployed ||
+    c.shield ||
+    c.moving ||
+    c.disabled ||
+    c.working
+  )
+    return
+  const { offset, hull, facing, subcell } = c
+  // Eleven mandatory values, plus the optional hull and infantry offset.
+  if (
+    Object.keys(c).length !== 11 + Number(!!offset) + Number(hull !== undefined) ||
+    (offset && Object.keys(offset).length !== 2)
+  )
+    return
+  const slot = ((facing * 8 + subcell) * 4 + Number(!!offset) * 2 + Number(hull !== undefined)) & 255
+  const last = poses[slot]
+  if (
+    last &&
+    last.subcell === subcell &&
+    last.facing === facing &&
+    last.hull === hull &&
+    last.offset?.x === offset?.x &&
+    last.offset?.y === offset?.y
+  )
+    return last
+  // The caller freezes new poses, including the offset, before publication.
+  poses[slot] = c
+  return undefined
+}
+function sealRow(row: Row, poses?: Combat[]) {
   // These two records have specialized children. The remaining topology
   // is checked here too, so a future sibling cannot bypass deep freezing.
   const { combat, own } = row
-  if (combat) {
+  const pose = combat && poses && restingPose(combat, poses)
+  if (pose) row.combat = pose
+  else if (combat) {
     // Named accesses keep the common mobile record on one fast path.
     // Point values are flat. Other capabilities can have nested effects.
     if (combat.moving) Object.freeze<Covered<Point, never>>(combat.moving)
@@ -514,7 +689,8 @@ function sealRow(row: Row) {
   if (own) {
     if (own.order !== idle) freeze(own.order)
     const detail = own.status
-    if (detail) {
+    if (detail && emptyStatus(detail)) own.status = emptyDetail
+    else if (detail) {
       if (detail.disguise) freeze(detail.disguise)
       if (detail.plan) freeze(detail.plan)
       if (detail.mission) freeze(detail.mission)
@@ -529,11 +705,109 @@ function sealRow(row: Row) {
   }
   Object.freeze<Covered<Row, 'combat' | 'own'>>(row)
 }
-function context(rules: Rules, shared = false) {
+// Geometry can be reused, not the result of any visibility test. Moving
+// generators are keyed by id and replace their own previous footprint.
+function coverage(width: number, height: number) {
+  const footprints = new Map<number, { x: number; y: number; radius: number; cells: number[] }>()
+  return (id: number, at: Point, radius: number) => {
+    const cached = footprints.get(id)
+    if (cached && cached.x === at.x && cached.y === at.y && cached.radius === radius) return cached.cells
+    const cells: number[] = []
+    for (let y = Math.max(0, at.y - radius); y <= Math.min(height - 1, at.y + radius); y++)
+      for (let x = Math.max(0, at.x - radius); x <= Math.min(width - 1, at.x + radius); x++)
+        if ((x - at.x) ** 2 + (y - at.y) ** 2 <= radius ** 2) cells.push(y * width + x)
+    if (footprints.size >= 128) footprints.clear()
+    footprints.set(id, { x: at.x, y: at.y, radius, cells })
+    return cells
+  }
+}
+// The union keeps generator and cell order, including overlapping disks.
+// Test direct sight on every projection. Only rebuild the published list
+// and membership set if the result actually changed for this seat.
+function interference() {
+  const empty = { cells: [] as number[], blocked: new Set<number>() }
+  const seats = new Map<
+    number,
+    {
+      disks: number[][]
+      keys: number[]
+      hidden: Uint8Array
+      result: typeof empty
+    }
+  >()
+  return (player: number, disks: number[][], direct: Pick<SightMask, 'has'>) => {
+    if (!disks.length) return empty
+    let entry = seats.get(player)
+    if (
+      !entry ||
+      entry.disks.length !== disks.length ||
+      disks.some((disk, i) => disk !== entry!.disks[i])
+    ) {
+      const keys = [...new Set(disks.flat())]
+      entry = { disks, keys, hidden: new Uint8Array(keys.length), result: empty }
+      seats.set(player, entry)
+    }
+    const { keys, hidden } = entry
+    let changed = false
+    for (let i = 0; i < keys.length; i++) {
+      const value = direct.has(keys[i]!) ? 0 : 1
+      if (value !== hidden[i]) {
+        hidden[i] = value
+        changed = true
+      }
+    }
+    if (changed) {
+      const cells = keys.filter((_, i) => hidden[i])
+      Object.freeze(cells)
+      entry.result = { cells, blocked: new Set(cells) }
+    }
+    return entry.result
+  }
+}
+// A damaged span can cover hundreds of cells. Check actual damage and
+// visibility before reusing the immutable record already held by this seat.
+function bridgeReports() {
+  const cache = new Map<number, { size: number; damage: Record<number, number> }>()
+  return (player: number, bridges: [number, number][], seen: (key: number) => boolean) => {
+    const previous = cache.get(player)
+    if (previous) {
+      let size = 0
+      for (const [key, harm] of bridges) {
+        if (!seen(key)) continue
+        if (previous.damage[key] !== harm) {
+          size = -1
+          break
+        }
+        size++
+      }
+      if (size === previous.size) return previous.damage
+    }
+    const damage: Record<number, number> = {}
+    let size = 0
+    for (const [key, harm] of bridges)
+      if (seen(key)) {
+        damage[key] = harm
+        size++
+      }
+    cache.set(player, { size, damage: Object.freeze(damage) })
+    return damage
+  }
+}
+function context(rules: Rules, survey?: ReturnType<typeof surveys>) {
   return {
+    poses: [] as Combat[],
+    batches: new WeakMap<readonly BuildJob[], BuildJob[]>(),
     catalogue: catalogue(rules),
+    coverage: coverage(rules.map.width, rules.map.height),
+    interference: interference(),
+    bridges: bridgeReports(),
     masks: new Map<number, SightMask>(),
-    survey: shared ? surveys() : undefined,
+    flashes: new WeakMap<number[], { extras: Set<number>; visible: number[] }>(),
+    survey,
+    fields: new Map<
+      number,
+      { all: Field[]; visible: number[]; satellite: boolean; blind: ReadonlySet<number>; fields: Field[] }
+    >(),
     publication: undefined as Publication | undefined,
   }
 }
@@ -541,18 +815,48 @@ function context(rules: Rules, shared = false) {
 // A projector belongs to a single match. Old published data are never
 // used as scratch space, even on a late grant or seat change.
 export function createObserver(rules: Rules) {
-  const seats = context(rules, true)
+  const survey = surveys(rules.map.width)
+  const seats = context(rules, survey)
+  const types: ChartTypes | undefined = Object.isFrozen(rules) ? new Map() : undefined
   let audience: ReturnType<typeof context> | undefined
-  return (s: State, player: number, frame?: FrameResult, overview = false) => {
-    const cache = overview ? (audience ??= context(rules, true)) : seats
+  function publication(s: State, frame?: FrameResult): Publication {
+    // The audience and a seat may visit the same commit in either order.
+    // Reuse the roster scan alone. All rows, masks and grants stay separate.
+    const previous =
+      seats.publication?.tick === s.nextTick && seats.publication.source.has(s)
+        ? seats.publication
+        : audience?.publication
+    const current =
+      previous &&
+      previous.tick === s.nextTick &&
+      previous.source.has(s) &&
+      (!previous.frame || !frame || previous.frame === frame)
+    return {
+      frame,
+      tick: s.nextTick,
+      source: new WeakSet([s]),
+      low: [],
+      publicRows: [],
+      silhouettes: [],
+      groups: new Map(),
+      facts: current ? previous.facts : frameFacts(rules, s, true, types),
+    }
+  }
+  function chart(s: State, player: number) {
+    // A restored world can have the same tick as the previous one. Check
+    // its identity without retaining a reference to the borrowed state.
+    if (seats.publication?.tick !== s.nextTick || !seats.publication.source.has(s))
+      seats.publication = publication(s)
+    const result = project(rules, s, player, seats, undefined, false, true)
+    Object.freeze(result.info.visible)
+    freeze(result)
+    return result
+  }
+  const read = (s: State, player: number, frame?: FrameResult, overview = false) => {
+    const cache = overview ? (audience ??= context(rules, survey)) : seats
     if (frame && Object.isFrozen(frame) && frame.nextTick === s.nextTick && s.players.length > 1) {
-      if (cache.publication?.frame !== frame) {
-        cache.publication = {
-          frame,
-          publicRows: [],
-          groups: new Map(),
-          facts: frameFacts(rules, s, true),
-        }
+      if (cache.publication?.frame !== frame || !cache.publication.source.has(s)) {
+        cache.publication = publication(s, frame)
       }
     } else cache.publication = undefined
     const result = project(rules, s, player, cache, frame, overview)
@@ -568,6 +872,7 @@ export function createObserver(rules: Rules) {
     }
     return result
   }
+  return Object.assign(read, { chart })
 }
 export function observe(rules: Rules, s: State, player: number, frame?: FrameResult) {
   return project(rules, s, player, context(rules), frame)
@@ -581,8 +886,26 @@ function project(
   player: number,
   cache: ReturnType<typeof context>,
   frame?: FrameResult,
+  overview?: boolean,
+): Projection<Row, Info, Signal>
+function project(
+  rules: Rules,
+  s: State,
+  player: number,
+  cache: ReturnType<typeof context>,
+  frame: undefined,
+  overview: false,
+  chart: true,
+): Chart
+function project(
+  rules: Rules,
+  s: State,
+  player: number,
+  cache: ReturnType<typeof context>,
+  frame?: FrameResult,
   overview = false,
-): Projection<Row, Info, Signal> {
+  chart = false,
+): Projection<Row, Info, Signal> | Chart {
   check(s.players.includes(player), 'UNKNOWN_PLAYER')
   const { width, height } = rules.map
   const scans =
@@ -597,74 +920,95 @@ function project(
   )
   const memory = s.globals.economy?.exploration?.[player]
   const rows: Row[] = []
+  const silhouettes: ChartRow[] = []
   const own = s.globals.economy?.houses[player]
-  // Jammer density must not multiply the cost of building a power grid.
-  // These networks contain live actors and are local to this projection.
-  const grids = new Map<number, Network>()
-  function gridOf(id: number) {
-    let result = grids.get(id)
-    if (!result) {
-      result = network(rules, s.entities, s.globals.economy!.houses[id]!, id, s.nextTick)
-      grids.set(id, result)
-    }
-    return result
+  // A network contains live actors. Share only the low-power bit needed
+  // for foreign jammers, aircraft, radar and superweapon status.
+  const publication = cache.publication
+  const low = publication?.low ?? []
+  function actors(id: number, sightOnly: boolean) {
+    if (!publication) return s.entities
+    const byOwner = sightOnly ? publication.facts.power : publication.facts.owners
+    return byOwner[id]?.map((i) => s.entities[i]!) ?? []
   }
-  const grid = own ? gridOf(player) : null
+  function lowPower(id: number) {
+    return (low[id] ??= network(
+      rules,
+      actors(id, true),
+      s.globals.economy!.houses[id]!,
+      id,
+      s.nextTick,
+    ).low)
+  }
+  const needsPower =
+    !chart || !publication || publication.facts.sensors[player] || own?.spyTech.includes('satellite')
+  const local = own && needsPower ? actors(player, chart) : undefined
+  const grid = own && local ? network(rules, local, own, player, s.nextTick) : null
+  if (grid) low[player] = grid.low
   const persistent = rules.map.match?.fogOfWar === false
   const satellite =
       overview ||
       (persistent && !!rules.map.match?.explored && !own?.shroudedAt) ||
       !!grid?.providers.has('satellite') ||
       (own?.revealUntil ?? 0) > s.nextTick,
-    blind = new Set<number>()
-  const publication = cache.publication
+    disks: number[][] = []
   // Direct allied sight and scans use the same circles. A satellite,
   // exploration history and gaps remain independent for every observer.
   const keys = !satellite && !memory,
     prepared = publication?.groups.get(group)
-  if (prepared === undefined || (!prepared && keys)) {
+  const direct = memory && directSight(memory, s.nextTick)
+  if (!direct && (prepared === undefined || (!prepared && keys))) {
     mask.refresh(player, s.entities, scans, keys, publication?.facts.sources?.get(player))
     publication?.groups.set(group, keys)
   }
   const {
+    bridges,
+    breaches,
     repairingDocks,
     submerged: divers,
     jammers,
     income,
     links,
     linked,
+    sites,
+    profiles,
+    anchors,
     ordinary: unmasked,
   } = publication?.facts ?? frameFacts(rules, s)
   const fundsPerPeriod = income[player] ?? 0
   if (!overview && (satellite || memory))
     for (const index of jammers) {
       const actor = s.entities[index]!
-      if (allied(rules, player, actor.owner) || gridOf(actor.owner).low) continue
+      if (allied(rules, player, actor.owner) || lowPower(actor.owner)) continue
       const d = rules.strategy!.products[actor.type]!
-      const r = d.gapRadius,
-        o = center(rules, actor)
-      for (let y = Math.max(0, o.y - r); y <= Math.min(height - 1, o.y + r); y++)
-        for (let x = Math.max(0, o.x - r); x <= Math.min(width - 1, o.x + r); x++)
-          if (!mask.has(y * width + x) && distanceSquared(o, { x, y }) <= (r * CELL) ** 2)
-            blind.add(y * width + x)
+      disks.push(cache.coverage(actor.id, center(rules, actor), d.gapRadius))
     }
+  const jammed = cache.interference(player, disks, direct ?? mask)
+  let blind = jammed.blocked
+  function reveal(key: number) {
+    if (!blind.has(key)) return
+    // Firing and sonar are temporary. Never write to a stored blind set.
+    if (blind === jammed.blocked) blind = new Set(blind)
+    blind.delete(key)
+  }
   // Firing grants a short-lived view, never exploration. Keep the normal
   // survey cache independent of each shot and publish only the extra cells.
-  const ordinary = memory ? mask.history(memory, blind) : mask.visible
+  const history = memory && mask.exploration(memory, blind, jammed.cells)
+  const ordinary = history ? history.cells : mask.visible
   const exposed = new Set<number>()
   const unobstructed = satellite && !blind.size
   const seen = (key: number) =>
     unobstructed ||
-    mask.has(key) ||
-    exposed.has(key) ||
-    ((satellite || exploredCell(memory, key)) && !blind.has(key))
+    (!direct && mask.has(key)) ||
+    (exposed.size > 0 && exposed.has(key)) ||
+    ((satellite || exploredCell(memory, key)) && (!blind.size || !blind.has(key)))
   for (const site of temporary ?? []) {
     for (let y = Math.max(0, site.y - 1); y < Math.min(height, site.y + site.height + 1); y++)
       for (let x = Math.max(0, site.x - 1); x < Math.min(width, site.x + site.width + 1); x++) {
         const key = y * width + x
         if (!seen(key)) {
           exposed.add(key)
-          blind.delete(key)
+          reveal(key)
         }
       }
   }
@@ -682,117 +1026,191 @@ function project(
           : detected(e, false))
       ) {
         exposed.add(k)
-        blind.delete(k)
+        reveal(k)
       }
     }
-  const visible = exposed.size ? [...ordinary, ...exposed].sort((a, b) => a - b) : ordinary
+  // A burst can reveal the same cells for several ticks or to several
+  // allies. Reuse only the sorted union of the exact same baseline and
+  // extras. Each seat keeps its own ordered temporary contacts.
+  let visible = ordinary
+  if (exposed.size) {
+    const last = cache.flashes.get(ordinary)
+    if (last && last.extras.size === exposed.size && [...exposed].every((key) => last.extras.has(key)))
+      visible = last.visible
+    else {
+      visible = [...ordinary, ...exposed].sort((a, b) => a - b)
+      if (cache.survey) cache.flashes.set(ordinary, { extras: exposed, visible })
+    }
+  }
+  // Only a committed exploration pass guarantees that direct sight is in
+  // this history. Its words exclude jammed cells and temporary reveals.
+  const packed = direct && !satellite && !exposed.size ? history?.words : undefined
   let economy: EconomyView | undefined
-  if (grid && own && rules.strategy) {
-    const { available, locked, prices } = cache.catalogue(player, own, grid)
+  let chartEconomy: ChartEconomy | undefined
+  if (own && rules.strategy) {
     const deposits = s.globals.economy!.deposits
     let fields: Field[] = []
     // Numeric deposit keys are already in cell order. For a large,
     // ordered survey, visit the sparse deposits instead of every cell.
     // Ordinary line of sight retains the original mask encounter order.
     if (satellite || ((memory || exposed.size) && visible.length > 1024)) {
-      const all =
-        cache.publication?.survey ??
-        cache.survey?.(deposits) ??
-        Object.values(deposits).map((f) => ({ ...f }))
-      if (cache.publication) cache.publication.survey = all
-      fields = !satellite || blind.size ? all.filter((f) => seen(cellKey(width, f))) : all
+      const survey: Survey = cache.publication?.survey ??
+        cache.survey?.(deposits) ?? { all: Object.values(deposits).map((f) => ({ ...f })) }
+      const { all } = survey
+      if (cache.publication) cache.publication.survey = survey
+      const prior = cache.fields.get(player)
+      const unchanged =
+        prior &&
+        prior.satellite === satellite &&
+        (satellite ? prior.blind === blind : prior.visible === visible)
+      if (satellite && !blind.size) fields = all
+      else if (unchanged && prior.all === all) fields = prior.fields
+      else if (unchanged && survey.changed && prior.all === survey.previous) {
+        fields = updateSurvey(width, prior.fields, deposits, survey.changed)
+        prior.all = all
+        prior.fields = fields
+      } else {
+        // The shared mineral survey is frozen. Visit it without invoking
+        // Array.filter's callback for each ore cell on each seat.
+        for (let i = 0; i < all.length; i++) {
+          const f = all[i]!
+          const key = cellKey(width, f)
+          if (packed ? exploredCell(packed, key) : satellite ? !blind.has(key) : seen(key)) fields.push(f)
+        }
+        if (cache.survey) {
+          Object.freeze(fields)
+          // Identity reuse is valid for a committed simulation's exploration
+          // words. Detached test snapshots can supply arbitrary direct sight.
+          if (satellite || depositRevision(deposits))
+            cache.fields.set(player, {
+              all,
+              visible,
+              satellite,
+              blind,
+              fields,
+            })
+        }
+      }
     } else
       for (const k of memory || exposed.size ? visible : mask.keys)
         if (deposits[k]) fields.push({ ...deposits[k]! })
-    const { supply, demand, low, radar, pads, aircraft } = grid
-    const breached = Object.entries(s.globals.economy!.wallDamage)
-      .filter(
-        ([key, harm]) =>
-          seen(Number(key)) && harm === rules.units[rules.map.match!.obstacles[Number(key)]!]!.hp,
-      )
-      .map(([key]) => Number(key))
-    const bridgeDamage: Record<number, number> = {}
-    for (const [key, harm] of Object.entries(s.globals.economy!.bridgeDamage))
-      if (seen(Number(key))) bridgeDamage[Number(key)] = harm
-    const rubble =
-      s.globals.economy!.rubble &&
-      Object.values(s.globals.economy!.rubble)
+    const breached = breaches.filter(seen)
+    const bridgeDamage = cache.bridges(player, bridges, seen)
+    if (chart) {
+      chartEconomy = {
+        fields,
+        breached,
+        bridgeDamage,
+        satellite,
+        blind: blind === jammed.blocked ? jammed.cells : [...blind],
+        ...(exposed.size ? { temporary: [...exposed] } : {}),
+        ...(own.shroudedAt !== undefined ? { shroudedAt: own.shroudedAt } : {}),
+      }
+    } else if (grid) {
+      const { supply, demand, low, radar, pads, aircraft } = grid
+      const { available, locked, prices } = cache.catalogue(player, own, grid)
+      const rubble =
+        s.globals.economy!.rubble &&
+        Object.values(s.globals.economy!.rubble)
+          .filter((p) => seen(cellKey(width, p)))
+          .map((p) => ({ ...p }))
+      const crates = Object.values(s.globals.economy!.crates)
         .filter((p) => seen(cellKey(width, p)))
-        .map((p) => ({ ...p }))
-    const crates = Object.values(s.globals.economy!.crates)
-      .filter((p) => seen(cellKey(width, p)))
-      .map(({ x, y }) => ({ x, y }))
-    const hazards = s.globals
-      .economy!.hazards.filter((h) => seen(cellKey(width, h.at)))
-      .map((h) => ({
-        at: { ...h.at },
-        until: h.until,
-        range: h.range,
-        ...(h.radiation
-          ? {
-              intensity: Math.min(
-                100,
-                Math.ceil(
-                  (100 * levelAt(rules.strategy!, h, s.nextTick)) / rules.strategy!.radiationLimit,
+        .map(({ x, y }) => ({ x, y }))
+      const hazards = s.globals
+        .economy!.hazards.filter((h) => seen(cellKey(width, h.at)))
+        .map((h) => ({
+          at: { ...h.at },
+          until: h.until,
+          range: h.range,
+          ...(h.radiation
+            ? {
+                intensity: Math.min(
+                  100,
+                  Math.ceil(
+                    (100 * levelAt(rules.strategy!, h, s.nextTick)) / rules.strategy!.radiationLimit,
+                  ),
                 ),
-              ),
-            }
-          : {}),
-      }))
-    // Derive the public weather from the scheduled strike, including the
-    // final clouds. Rejoining or switching seats needs no earlier notices.
-    const weather = s.globals.economy!.strikes.find((event) => event.ability === 'storm')
-    const dominatorUntil = s.globals.economy!.dominatorUntil
-    const activeStorm = weather && weather.at < s.nextTick
-    economy = {
-      ...own,
-      primary: Object.fromEntries(
-        [...grid.factories]
-          .filter(([lane]) => lane !== 'structure' && lane !== 'defense')
-          .map(([lane, factories]) => [lane, factories[0]!.id]),
-      ),
-      spyTech: [...own.spyTech],
-      queues: ordersOf(own.queues),
-      breached,
-      ...(rubble?.length ? { rubble } : {}),
-      crates,
-      hazards,
-      bridgeDamage,
-      satellite,
-      blind: [...blind],
-      ...(exposed.size ? { temporary: [...exposed] } : {}),
-      prices,
-      available,
-      locked,
-      supply,
-      demand,
-      low,
-      ...(dominatorUntil && dominatorUntil > s.nextTick ? { dominatorUntil } : {}),
-      radar: !activeStorm && (overview || radar),
-      ...(weather ? { storm: activeStorm ? 'active' : 'approaching' } : {}),
-      pads,
-      aircraft,
-      fundsPerPeriod,
-      fields,
-      outages: s.players.flatMap((owner) => {
-        const until = s.globals.economy!.houses[owner]!.blackout
-        return until > s.nextTick ? [{ owner, until }] : []
-      }),
-      eliminatedPlayers: s.players.filter((id) => s.globals.economy!.houses[id]!.eliminated),
-    }
-    for (const [lane, factories] of grid.factories) {
-      const job = own.queues[lane][0]
-      if (!job || job.stuck || job.work >= rules.strategy.products[job.type]!.time * 1000) continue
-      const step = productionStep(rules, grid, job, factories.length)
-      if (step.paid - job.paid <= own.credits) (economy.nextProduction ??= {})[lane] = step
+              }
+            : {}),
+        }))
+      // Derive the public weather from the scheduled strike, including the
+      // final clouds. Rejoining or switching seats needs no earlier notices.
+      const weather = s.globals.economy!.strikes.find((event) => event.ability === 'storm')
+      const dominatorUntil = s.globals.economy!.dominatorUntil
+      const activeStorm = weather && weather.at < s.nextTick
+      economy = {
+        ...own,
+        primary: Object.fromEntries(
+          [...grid.factories]
+            .filter(([lane]) => lane !== 'structure' && lane !== 'defense')
+            .map(([lane, factories]) => [lane, factories[0]!.id]),
+        ),
+        spyTech: [...own.spyTech],
+        queues: ordersOf(own.queues, cache.batches),
+        breached,
+        ...(rubble?.length ? { rubble } : {}),
+        crates,
+        hazards,
+        bridgeDamage,
+        satellite,
+        blind: blind === jammed.blocked ? jammed.cells : [...blind],
+        ...(exposed.size ? { temporary: [...exposed] } : {}),
+        prices,
+        available,
+        locked,
+        supply,
+        demand,
+        low,
+        ...(dominatorUntil && dominatorUntil > s.nextTick ? { dominatorUntil } : {}),
+        radar: !activeStorm && (overview || radar),
+        ...(weather ? { storm: activeStorm ? 'active' : 'approaching' } : {}),
+        pads,
+        aircraft,
+        fundsPerPeriod,
+        fields,
+        outages: s.players.flatMap((owner) => {
+          const until = s.globals.economy!.houses[owner]!.blackout
+          return until > s.nextTick ? [{ owner, until }] : []
+        }),
+        eliminatedPlayers: s.players.filter((id) => s.globals.economy!.houses[id]!.eliminated),
+      }
+      for (const [lane, factories] of grid.factories) {
+        const job = own.queues[lane][0]
+        if (!job || job.stuck || job.work >= rules.strategy.products[job.type]!.time * 1000) continue
+        const step = productionStep(rules, grid, job, factories.length)
+        if (step.paid - job.paid <= own.credits) (economy.nextProduction ??= {})[lane] = step
+      }
     }
   }
   function detected(e: ReadActor, masked: boolean) {
     if (!masked && grid && tagged(rules, e.type, 'dive') && psychicSonar(rules, grid, position(e)))
       return true
+    // Personal sonar was checked above. Teammates share the same
+    // detectors, but disguise and stealth use different tests.
+    const team = rules.map.match?.teams[player]
+    if (!publication || !team) return inRange(e, masked)
+    const reveals = (publication.reveals ??= new Map())
+    let checks = reveals.get(team)
+    if (!checks) reveals.set(team, (checks = new Map()))
+    const key = masked ? -e.id : e.id
+    const prior = checks.get(key)
+    if (prior !== undefined) return prior
+    const value = inRange(e, masked)
+    checks.set(key, value)
+    return value
+  }
+  function inRange(e: ReadActor, masked: boolean) {
+    // Mobile devices do not contribute to the disguise counters.
+    if (masked && rules.strategy?.timing)
+      return sensorContact(rules, s.globals.economy?.detectors, player, position(e), [], true)
+    // A solo seat already has its complete, ordered roster for the grid.
+    // Chart-only grids omit mobile detectors. Teams need all allied units.
     detectors ??= new Vicinity(
       rules,
-      s.entities.filter((a) => !a.parts.missile && allied(rules, player, a.owner)),
+      publication && local && !chart && !rules.map.match?.teams[player]
+        ? local.filter((a) => !a.parts.missile)
+        : s.entities.filter((a) => !a.parts.missile && allied(rules, player, a.owner)),
     )
     const at = position(e)
     if (rules.strategy?.timing && (masked || tagged(rules, e.type, 'stealth') || e.parts.service?.cloak))
@@ -804,7 +1222,7 @@ function project(
         e,
         masked,
         !tagged(rules, a.type, 'radar') ||
-          !!(a.owner && (a.parts.service?.disabledUntil ?? 0) <= s.nextTick && !gridOf(a.owner).low),
+          !!(a.owner && (a.parts.service?.disabledUntil ?? 0) <= s.nextTick && !lowPower(a.owner)),
         distanceSquared(center(rules, a), at),
       )
     })
@@ -817,35 +1235,49 @@ function project(
   function publish(row: Row) {
     if (cache.survey) {
       if ((row.own && deploying) || linked.has(row.id)) pending.push(row)
-      else sealRow(row)
+      else sealRow(row, cache.poses)
     }
     rows.push(row)
   }
-  for (let i = 0; i < s.entities.length; i++) {
+  const count = chart ? sites.length : s.entities.length
+  for (let index = 0; index < count; index++) {
+    const i = chart ? sites[index]! : index
+    const e = s.entities[i]!
+    const profile = profiles[i]
+    // Reject the many unseen one-cell actors before looking up their
+    // product, concealment rules or status. A building may extend into sight.
+    if (!unobstructed && (e.owner !== player || !rules.strategy)) {
+      const key = anchors ? anchors[i]! : cellKey(width, position(e))
+      if (!(packed ? exploredCell(packed, key) : seen(key))) {
+        if (!profile || profile.single) continue
+        const box = profile.product
+        if (
+          packed
+            ? !exploredArea(packed, key, width, box.width, box.height)
+            : !mask.intersects(position(e), box.width, box.height, seen)
+        )
+          continue
+      }
+    }
     // Check sight even for shared rows. Foreign uniforms, hidden enemies
     // and beam sources must pass through this observer's full projection.
-    const contact = publication?.publicRows[i]
-    if (
-      contact &&
-      contact.owner !== player &&
-      (unmasked?.[i] || allied(rules, player, contact.owner)) &&
-      (unobstructed || seen(cellKey(width, contact)))
-    ) {
-      rows.push(contact)
+    const outline = chart ? publication?.silhouettes[i] : undefined
+    if (outline && outline.owner !== player) {
+      silhouettes.push(outline)
       continue
     }
-    const e = s.entities[i]!,
-      d = rules.strategy?.products[e.type],
+    const contact = publication?.publicRows[i]
+    if (contact && contact.owner !== player && (unmasked?.[i] || allied(rules, player, contact.owner))) {
+      if (chart) silhouettes.push(contact)
+      else rows.push(contact)
+      continue
+    }
+    const d = profile?.product,
       status = e.parts.service
     if (status?.mineRestUntil !== undefined) continue
-    if (
-      (!d || e.owner !== player) &&
-      !seen(cellKey(width, position(e))) &&
-      (!d || d.width * d.height === 1 || !mask.intersects(position(e), d.width, d.height, seen))
-    )
-      continue
-    const hostile = !overview && !!d && !allied(rules, player, e.owner)
-    const cover = d && (hostile || d.camouflageDelay) ? disguise(rules, e, s.nextTick) : undefined
+    const hostile = !unmasked?.[i] && !overview && !!d && !allied(rules, player, e.owner)
+    const cover =
+      d && !unmasked?.[i] && (hostile || d.camouflageDelay) ? disguise(rules, e, s.nextTick) : undefined
     let masked: { owner: number; type: string } | undefined
     if (hostile && cover && cover !== 'tree') {
       if (!rules.strategy?.timing || !detected(e, true)) masked = cover
@@ -873,12 +1305,19 @@ function project(
         : undefined
     const other = shared?.[i]
     if (other) {
-      rows.push(other)
+      if (chart) silhouettes.push(other)
+      else rows.push(other)
       continue
     }
-    const unit = rules.units[e.type]!,
-      { weapon, health, order, control } = e.parts
+    const unit = profile?.unit ?? rules.units[e.type]!,
+      { health } = e.parts
     const cell = position(e)
+    const owned =
+      e.owner === player &&
+      !e.parts.missile &&
+      !status?.sortie &&
+      !status?.wing &&
+      !(status?.factory && (profile?.worker ?? tagged(rules, e.type, 'worker')))
     const row: Row = {
       id: e.id,
       type: e.type,
@@ -888,15 +1327,64 @@ function project(
       x: cell.x,
       y: cell.y,
     }
+    if (masked) {
+      row.type = masked.type
+      row.owner = masked.owner
+      row.maxHp = rules.units[row.type]!.hp
+      row.hp =
+        health.hp === unit.hp
+          ? row.maxHp
+          : Math.max(1, Math.min(row.maxHp - 1, Math.ceil((health.hp * row.maxHp) / unit.hp)))
+    }
+    if (chart) {
+      if (building(rules.strategy!.products[row.type]!)) {
+        const contact: ChartRow = row
+        if (owned) contact.own = true
+        silhouettes.push(Object.freeze(contact))
+        if (publication && !owned && unmasked?.[i]) publication.silhouettes[i] = contact
+      }
+      continue
+    }
+    complete(row, e, profile, owned, !!masked, cover === 'tree')
+    publish(row)
+    if (shared) shared[i] = row
+  }
+  if (chart) {
+    Object.freeze(silhouettes)
+    return {
+      nextTick: s.nextTick,
+      rows: silhouettes,
+      info: { player, visible, ...(chartEconomy ? { economy: chartEconomy } : {}) },
+    }
+  }
+  return report(rules, s, player, frame, {
+    rows,
+    visible,
+    economy,
+    grid,
+    overview,
+    seen,
+    attacks,
+    links,
+    pending,
+  })
+
+  // Only full observations need private orders, movement, weapon poses and
+  // status. Keep this work off the building-memory and rejected-contact paths.
+  function complete(
+    row: Row,
+    e: ReadActor,
+    profile: ChartType | undefined,
+    owned: boolean,
+    masked: boolean,
+    tree: boolean,
+  ) {
+    const { weapon, health, order, control, service: status } = e.parts
+    const unit = profile?.unit ?? rules.units[e.type]!,
+      cell = position(e)
     if (cell.under) row.under = true
     if (!e.owner && status?.neutral) row.neutral = status.neutral
-    if (
-      e.owner === player &&
-      !e.parts.missile &&
-      !status?.sortie &&
-      !status?.wing &&
-      !(status?.factory && tagged(rules, e.type, 'worker'))
-    )
+    if (owned)
       row.own = {
         order:
           order.kind === 'idle' && cache.survey
@@ -910,7 +1398,8 @@ function project(
         fireAt: weapon.fireAt,
         controllers: control.links.length,
       }
-    if (status && d) {
+    if (status && profile) {
+      const { product: d, worker } = profile
       const halt = status.halt
       const { moving, travel } = observedTravel(rules, e, s.globals.economy?.bridgeDamage)
       const course =
@@ -954,13 +1443,6 @@ function project(
                 ? { x: status.walk.x, y: status.walk.y }
                 : null
       if (masked) {
-        row.type = masked.type
-        row.owner = masked.owner
-        row.maxHp = rules.units[row.type]!.hp
-        row.hp =
-          health.hp === unit.hp
-            ? row.maxHp
-            : Math.max(1, Math.min(row.maxHp - 1, Math.ceil((health.hp * row.maxHp) / unit.hp)))
         row.combat = {
           // A copied jump infantry uniform walks on the ground.
           ...(offset ? { offset } : {}),
@@ -977,15 +1459,13 @@ function project(
           disabled: false,
           working: false,
         }
-        publish(row)
-        continue
+        return
       }
       // Keep the common mobile record in one shape. Optional capabilities
       // are projected explicitly so a new service field is private by default.
       const { tags } = unit,
         now = s.nextTick
       const gather = status.mission?.kind === 'gather' ? status.mission : undefined
-      const worker = tags.includes('worker')
       const stationary = order.kind === 'idle' && !moving
       const loading = gather && stationary && (gather.phase === 'loading' || gather.phase === 'finishing')
       const unloading = !worker && stationary && gather?.phase === 'unloading'
@@ -1006,20 +1486,14 @@ function project(
           status.frozenUntil > now ||
           !!status.lift ||
           status.disabledUntil > now ||
-          !!(
-            e.owner &&
-            !row.own &&
-            d.powered &&
-            d.producers.includes('aircraft') &&
-            gridOf(e.owner).low
-          ) ||
+          !!(e.owner && !row.own && d.powered && d.producers.includes('aircraft') && lowPower(e.owner)) ||
           !!(
             row.own &&
             ((d.powered &&
               !tags.includes('satellite') &&
               grid?.low &&
               !(tags.includes('overpowerable') && chargers(rules, s.entities, e, now) >= 2)) ||
-              (tags.includes('robot') && (grid?.low || !grid?.providers.has('robot-control'))))
+              (profile.robot && (grid?.low || !grid?.providers.has('robot-control'))))
           ),
         working:
           repairingDocks.has(e.id) ||
@@ -1047,7 +1521,7 @@ function project(
       if (weapon.spool && (weapon.spool.active || weapon.heat > 0)) combat.spinningBarrels = true
       if (status.hover) combat.hover = status.hover.height
       if (status.flight) combat.altitude = status.flight.height
-      if (cover === 'tree' && allied(rules, e.owner, player)) combat.camouflaged = true
+      if (tree && allied(rules, e.owner, player)) combat.camouflaged = true
       if (status.repairing) combat.repairing = true
       // An air command can lose its radar while Airborne keeps charging.
       const abilityPaused = !!(
@@ -1056,7 +1530,7 @@ function project(
         ((status.buildUntil ?? 0) > now ||
           status.disabledUntil > now ||
           status.frozenUntil > now ||
-          ((d.abilityPowered ?? d.powered) && gridOf(e.owner).low))
+          ((d.abilityPowered ?? d.powered) && lowPower(e.owner)))
       )
       if (e.owner && d.special && tags.includes('superweapon'))
         combat.recharge = { charge: status.charge, paused: abilityPaused }
@@ -1101,10 +1575,7 @@ function project(
         if (rules.strategy?.timing?.parachuteMaxFallRate)
           combat.altitude = parachuteHeight(rules.strategy.timing, status.droppingUntil - now)
       }
-      const provider =
-        e.owner === player && grid && (grid.providers.has('hospital') || grid.providers.has('workshop'))
-          ? careProvider(d, tags)
-          : undefined
+      const provider = profile.care
       if (provider && e.owner === player && grid?.providers.has(provider)) {
         combat.care = provider
         if (status.healedAt) combat.healedAt = status.healedAt
@@ -1118,10 +1589,10 @@ function project(
           dy: y - cell.y,
         }
       }
-      if (tags.includes('dive')) {
+      if (profile.dive) {
         if (submerged(e, now)) combat.diving = true
         else combat.surfaced = true
-      } else if (tags.includes('submerged') && weapon.readyAt > now) combat.surfaced = true
+      } else if (profile.submerged && weapon.readyAt > now) combat.surfaced = true
       if (status.passengers[0] && tags.includes('tankbunker')) {
         combat.exposedVehicle = status.passengers[0].type
         const gate = status.bunker
@@ -1210,9 +1681,39 @@ function project(
           ].map((step) => ({ type: step.type, args: { ...step.args } }))
       }
     }
-    publish(row)
-    if (shared) shared[i] = row
   }
+}
+// Resolve references only after the authorized rows are complete. Contacts
+// and links are scoped to this observer even on the shared publication path.
+function report(
+  rules: Rules,
+  s: State,
+  player: number,
+  frame: FrameResult | undefined,
+  {
+    rows,
+    visible,
+    economy,
+    grid,
+    overview,
+    seen,
+    attacks,
+    links,
+    pending,
+  }: {
+    rows: Row[]
+    visible: number[]
+    economy: EconomyView | undefined
+    grid: ReturnType<typeof network> | null
+    overview: boolean
+    seen: (key: number) => boolean
+    attacks: { site: number; source: number }[]
+    links: Publication['facts']['links']
+    pending: Row[]
+  },
+): Projection<Row, Info, Signal> {
+  const { width } = rules.map
+  const persistent = rules.map.match?.fogOfWar === false
   const events: Signal[] = []
   for (const result of frame?.decisions ?? [])
     if (result.playerId === player) {

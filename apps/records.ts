@@ -2,7 +2,7 @@ import { check, digest, freeze, identifier, integer, record } from '../packages/
 import type { Json } from '../packages/contracts/data.js'
 import { compareCommands, MAX_BATCH_COMMANDS, validateCommand } from '../packages/contracts/commands.js'
 import type { CommittedBatch, Command } from '../packages/contracts/protocol.js'
-import { packFile, unpackFile, MAX_FILE_BYTES } from '../packages/persistence/index.js'
+import { packFile, packSnapshot, unpackFile, MAX_FILE_BYTES } from '../packages/persistence/index.js'
 import type { FileKind } from '../packages/persistence/index.js'
 import type { ContentLock } from '../packages/content/index.js'
 import type { SparseStream } from '../packages/input/replay.js'
@@ -67,17 +67,17 @@ export type Snapshot = ReturnType<Match['capture']>
 export type Mark = { tick: number; hash: string }
 type Continuation = { kind: 'save'; pending: CommittedBatch; brains: Json[]; revision: number }
 type Film = { kind: 'replay'; input: SparseStream; checks: Mark[]; finalHash: string }
-export type RecordData = {
+type RecordBody = {
   launch: Launch
   lock: ContentLock
   snapshot: Snapshot
-  startHash: string
   end: number
   auto: boolean
   bots: string[]
   notes: Json
   tickRate: number
 } & (Continuation | Film)
+export type RecordData = RecordBody & { startHash: string }
 export interface Archive {
   kind: FileKind
   launch: Launch
@@ -93,7 +93,7 @@ const hash = (s: unknown) => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 const unique = (ids: unknown): ids is string[] =>
   Array.isArray(ids) && new Set(ids).size === ids.length && ids.every((id) => !!identifier(id))
 
-function validateLaunch(data: RecordData) {
+function validateLaunch(data: RecordBody) {
   const { launch, lock, bots, auto } = data
   check(
     record(launch) &&
@@ -205,9 +205,9 @@ function validateInputs(data: RecordData) {
   // This validates the complete interval before an active match may be replaced.
   return new ReplayInput(first, data.end, data.input)
 }
-export function writeRecord(data: RecordData) {
+export function writeRecord(data: RecordBody & { startHash?: string }) {
   validateLaunch(data)
-  return packFile(data.kind, data)
+  return 'startHash' in data ? packFile(data.kind, data) : packSnapshot(data.kind, data)
 }
 export function readRecord(text: string): Archive {
   const file = unpackFile(text)

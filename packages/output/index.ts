@@ -53,7 +53,7 @@ interface Entry<R, I, E> {
   grant: Grant
   generation: number
   active: boolean
-  view: View<R, I>
+  view: View<R, I> | undefined
   subscriptions: Set<Subscription<R, I, E>>
 }
 
@@ -65,22 +65,73 @@ export function sameData(left: unknown, right: unknown): boolean {
   if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false
   if (Array.isArray(left)) {
     if (!Array.isArray(right) || left.length !== right.length) return false
-    for (let i = 0; i < left.length; i++) if (!sameData(left[i], right[i])) return false
+    for (let i = 0; i < left.length; i++)
+      if (left[i] !== right[i] && !sameData(left[i], right[i])) return false
     return true
   }
   if (Array.isArray(right)) return false
   const a = left as Record<string, unknown>,
     b = right as Record<string, unknown>
-  const keys = Object.keys(a)
-  if (keys.length !== Object.keys(b).length) return false
-  for (const key of keys) if (!Object.hasOwn(b, key) || !sameData(a[key], b[key])) return false
+  // Most rows have only scalar children. Let the engine enumerate their
+  // shape without allocating two key arrays at every level on every tick.
+  let size = 0
+  for (const key in a) {
+    if (!Object.hasOwn(a, key)) continue
+    if (!Object.hasOwn(b, key)) return false
+    const x = a[key],
+      y = b[key]
+    if (x !== y && !sameData(x, y)) return false
+    size++
+  }
+  return size === Object.keys(b).length
+}
+
+function ordered(rows: readonly { id: number }[]) {
+  for (let i = 1; i < rows.length; i++) if (!(rows[i - 1]!.id < rows[i]!.id)) return false
   return true
+}
+
+function difference<R extends { id: number }>(
+  before: readonly R[],
+  after: readonly R[],
+  same: ((a: R, b: R) => boolean) | undefined,
+) {
+  const rows: R[] = [],
+    leftVisibility: number[] = []
+  // Tactical projections are in increasing entity order. Merge them in a
+  // single pass without a Map entry and key/value pair per visible actor.
+  if (same && ordered(before) && ordered(after)) {
+    let cursor = 0
+    for (const row of after) {
+      while (cursor < before.length && before[cursor]!.id < row.id)
+        leftVisibility.push(before[cursor++]!.id)
+      const old = before[cursor]
+      if (old?.id === row.id) {
+        cursor++
+        if (same(old, row)) continue
+      }
+      rows.push(row)
+    }
+    while (cursor < before.length) leftVisibility.push(before[cursor++]!.id)
+  } else {
+    const old = new Map(before.map((row) => [row.id, row]))
+    for (const row of after) {
+      const last = old.get(row.id)
+      if (!last || !(same ? same(row, last) : canonical(row) === canonical(last))) rows.push(row)
+      old.delete(row.id)
+    }
+    for (const id of old.keys()) leftVisibility.push(id)
+  }
+  // Both views were recursively sealed by the adapter.
+  return { rows: Object.freeze(rows), leftVisibility: Object.freeze(leftVisibility) }
 }
 
 // Every diff operates on two already-authorized views. A concealed change can
 // never be inferred from a missing raw delta, global event counter or payload.
 export class OutputAdapter<State, Row extends { readonly id: number }, Info, Signal> {
   readonly #entries = new Map<string, Entry<Row, Info, Signal>>()
+  readonly #projections = new Map<number | string, Projection<Row, Info, Signal>>()
+  #frame: FrameResult | undefined
   #generation = 0
   #state: State
   constructor(
@@ -89,7 +140,7 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
     // detached projectors transfer freshly allocated data for us to freeze.
     private readonly project:
       | Projector<State, Row, Info, Signal>
-      | { detached: Projector<State, Row, Info, Signal> },
+      | { detached: Projector<State, Row, Info, Signal>; sameRow?: (a: Row, b: Row) => boolean },
     private readonly limit = 16,
     private readonly onError: (error: unknown) => void = () => {},
   ) {
@@ -106,11 +157,28 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
     return result
   }
 
+  #projection({ player, overview }: Grant) {
+    // An overview must never satisfy a player's query, even for the same id.
+    const key = overview ? 'overview:' + player : player
+    let value = this.#projections.get(key)
+    if (!value) {
+      value = this.#authorized(player, this.#frame, overview)
+      this.#projections.set(key, value)
+    }
+    return value
+  }
+
+  #current(entry: Entry<Row, Info, Signal>) {
+    return (entry.view ??= this.#projection(entry.grant).view)
+  }
+
   register(grant: Grant, baseline?: State): ObservationPort<Row, Info, Signal> {
     check(!this.#entries.has(grant.id), 'DUPLICATE_GRANT')
     if (baseline !== undefined) {
       check(!this.#entries.size, 'BASELINE_WHILE_ACTIVE')
       this.#state = baseline
+      this.#frame = undefined
+      this.#projections.clear()
     }
     const entry: Entry<Row, Info, Signal> = {
       grant: structuredClone(grant),
@@ -127,11 +195,11 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
     const port: ObservationPort<Row, Info, Signal> = {
       query: () => {
         authorize('state')
-        return entry.view
+        return this.#current(entry)
       },
       entity: (id) => {
         authorize('state')
-        return entry.view.rows.find((row) => row.id === id)
+        return this.#current(entry).rows.find((row) => row.id === id)
       },
       subscribe: (topics, receive) => {
         check(topics.length > 0, 'EMPTY_SUBSCRIPTION')
@@ -156,12 +224,17 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
     const e = this.#entries.get(id)
     if (!e) return
     e.active = false
+    e.view = undefined
     for (const sub of e.subscriptions) sub.queued.length = 0
     e.subscriptions.clear()
     this.#entries.delete(id)
+    if (!this.#entries.size) {
+      this.#projections.clear()
+      this.#frame = undefined
+    }
   }
   #baseline(e: Entry<Row, Info, Signal>): Notice<Row, Info, Signal> {
-    return { kind: 'baseline', view: e.view, generation: e.generation }
+    return { kind: 'baseline', view: this.#current(e), generation: e.generation }
   }
   #enqueue(
     entry: Entry<Row, Info, Signal>,
@@ -196,14 +269,17 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
   }
   publish(state: State, frame: FrameResult) {
     this.#state = state
-    const projections = new Map<number, Projection<Row, Info, Signal>>()
+    this.#frame = frame
+    this.#projections.clear()
     for (const entry of this.#entries.values()) {
-      const player = entry.grant.player
-      // Keep unrestricted output in a separate cache from the actual seat.
-      const key = entry.grant.overview ? -player : player
-      const { view, events } =
-        projections.get(key) ?? this.#authorized(player, frame, entry.grant.overview)
-      projections.set(key, { view, events })
+      // Query-only seats (notably BOTs) read the latest committed tick on
+      // demand. A subscriber still receives every tick, and external
+      // projectors keep their original synchronous snapshot semantics.
+      if (!entry.subscriptions.size && typeof this.project !== 'function') {
+        entry.view = undefined
+        continue
+      }
+      const { view, events } = this.#projection(entry.grant)
       const previous = entry.view
       entry.view = view
       if (!entry.subscriptions.size) continue
@@ -218,24 +294,18 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
             })
         continue
       }
-      const old = new Map(previous.rows.map((row) => [row.id, row]))
-      const rows: Row[] = []
-      for (const row of view.rows) {
-        const last = old.get(row.id)
-        if (
-          !last ||
-          !(typeof this.project === 'function' ? canonical(row) === canonical(last) : sameData(row, last))
-        )
-          rows.push(row)
-        old.delete(row.id)
-      }
+      // A state subscription materializes its baseline before the first diff.
+      check(previous, 'MISSING_BASELINE')
       const delta: Delta<Row, Info> = {
         kind: 'delta',
         generation: entry.generation,
         baseTick: previous.nextTick,
         nextTick: view.nextTick,
-        rows,
-        leftVisibility: [...old.keys()],
+        ...difference(
+          previous.rows,
+          view.rows,
+          typeof this.project === 'function' ? undefined : (this.project.sameRow ?? sameData),
+        ),
         info: view.info,
       }
       freeze(delta)

@@ -4,7 +4,7 @@ import { changeDeployment } from './flight.js'
 import { survivors } from './crew.js'
 import { acceptsRally, unitLane } from './foundation.js'
 import { DepositSearch } from './deposits.js'
-import { deliver, finishDeparture, onRamp } from './factory.js'
+import { deliver, finishDeparture, onRamp, ProductionTraffic } from './factory.js'
 import { wallLine } from './walls.js'
 import { areaAbility } from './effects.js'
 import type { Command } from '../../packages/contracts/protocol.js'
@@ -444,15 +444,19 @@ function reconcile(w: GameWorld, id: number, h: House, grid: Network) {
     const list = h.queues[lane]
     const before = list.length
     let amount = 0
-    for (let i = list.length - 1; i >= 0; i--) {
-      const item = list[i]!
-      if (!productionDependency(w.rules, h, grid, item.type)) continue
+    // A single order may add a hundred identical jobs. Prerequisites
+    // depend on the product and this grid, never on an individual job.
+    for (let end = list.length; end > 0; ) {
+      const stop = end
+      const type = list[--end]!.type
+      while (end > 0 && list[end - 1]!.type === type) end--
+      if (!productionDependency(w.rules, h, grid, type)) continue
       if (grid.disabledBuildings) {
         permanent ??= network(w.rules, w.entities(), h, id, Number.MAX_SAFE_INTEGER)
-        if (!productionDependency(w.rules, h, permanent, item.type)) continue
+        if (!productionDependency(w.rules, h, permanent, type)) continue
       }
-      amount += item.paid
-      list.splice(i, 1)
+      for (let i = stop - 1; i >= end; i--) amount += list[i]!.paid
+      list.splice(end, stop - end)
     }
     if (before !== list.length) {
       h.credits += amount
@@ -498,7 +502,14 @@ export const productionSettlement: System<Tactics> = {
   },
 }
 
-function produce(w: GameWorld, id: number, h: House, lane: Lane, grid: Network) {
+function produce(
+  w: GameWorld,
+  id: number,
+  h: House,
+  lane: Lane,
+  grid: Network,
+  traffic: ProductionTraffic,
+) {
   const list = h.queues[lane]
   const job = list[0]
   if (!job) return
@@ -544,7 +555,7 @@ function produce(w: GameWorld, id: number, h: House, lane: Lane, grid: Network) 
   }
   if (job.stuck && w.tick % 8) return
   for (const factory of factories) {
-    const e = deliver(w, factory, job.type)
+    const e = deliver(w, factory, job.type, traffic)
     if (e === 'clearing') break
     if (!e) continue
     w.emit('production:delivered', { owner: id, unit: job.type, factory: factory.type, ...position(e) })
@@ -560,7 +571,7 @@ function produce(w: GameWorld, id: number, h: House, lane: Lane, grid: Network) 
           (service(clone).buildUntil ?? 0) > w.tick
         )
           continue
-        const copy = deliver(w, clone, job.type)
+        const copy = deliver(w, clone, job.type, traffic)
         if (copy && copy !== 'clearing') {
           copyExperience(service(copy), service(e))
           h.built++
@@ -576,22 +587,23 @@ function produce(w: GameWorld, id: number, h: House, lane: Lane, grid: Network) 
 
 export function production(w: GameWorld, grids: Map<number, Network>) {
   let deposits: DepositSearch | undefined
+  const traffic = new ProductionTraffic()
   for (const [id, grid] of grids) {
     const h = house(w, id)
     if (h.eliminated) continue
     reconcile(w, id, h, grid)
-    for (const lane of lanes) produce(w, id, h, lane, grid)
+    for (const lane of lanes) produce(w, id, h, lane, grid, traffic)
   }
   const rules = w.rules.strategy!
-  for (const e of w.entities()) {
+  const actors = w.roster()
+  for (const e of actors) {
+    if (!w.remains(actors, e)) continue
     if (!e.owner) continue
-    const d = spec(w, e),
-      s = service(e),
-      h = house(w, e.owner)
+    const s = service(e)
     if (s.sale) {
       const elapsed = w.tick - s.sale.start
       if (elapsed === 2) survivors(w, e, e.owner, true, s.sale.amount)
-      if (elapsed >= d.sellDelay!) finalizeSale(w, e, s.sale.amount)
+      if (elapsed >= spec(w, e).sellDelay!) finalizeSale(w, e, s.sale.amount)
       continue
     }
     if (w.tick % 15 === 0 && awaitingEvacuation(w, e)) disembark(w, e)
@@ -606,6 +618,8 @@ export function production(w: GameWorld, grids: Map<number, Network>) {
       if (w.tick < s.buildUntil) continue
       delete s.buildUntil
     }
+    if (s.initialized && !s.repairing && !w.rules.map.match!.autoRepair) continue
+    const d = spec(w, e)
     if (!s.initialized) {
       if (d.bonus) {
         deposits ??= DepositSearch.forPhase(w)
@@ -629,6 +643,7 @@ export function production(w: GameWorld, grids: Map<number, Network>) {
     s.repairing = true
     if (w.tick % rules.repairDelay) continue
     const { healed, cost } = buildingRepair(w.rules, e.type, hp.hp)
+    const h = house(w, e.owner)
     if (h.credits < cost) continue
     h.credits -= cost
     hp.hp += healed

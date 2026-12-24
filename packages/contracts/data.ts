@@ -47,6 +47,18 @@ export function compareKeys(a: string, b: string): number {
 // Hash only the portable data model. In particular, JSON.stringify alone silently
 // converts NaN, drops undefined fields and loses holes or keys of Maps.
 export function canonical(value: unknown): string {
+  return serialize(value)
+}
+
+// The envelope embeds the same snapshot whose digest it records. Reuse
+// that validated encoding only within this call, never across mutations.
+// Callers supply data, never a fragment of pre-encoded JSON.
+export function canonicalEnvelope(part: object, wrap: (hash: string) => unknown) {
+  const text = canonical(part)
+  return serialize(wrap(digestBytes(utf8.encode(text))), { part, text })
+}
+
+function serialize(value: unknown, snapshot?: { part: object; text: string }): string {
   const seen = new Set<object>()
   // Entity components often share a layout. Reuse key ordering and escaped
   // prefixes only within this encoding. Verify the complete key list on
@@ -56,11 +68,14 @@ export function canonical(value: unknown): string {
     sorted: string[]
     prefixes: string[]
   }
-  const layouts = new Map<string, Layout>()
+  // The same first field occurs in many differently sized components.
+  // Separate them by key count without building a composite string.
+  const layouts: Map<string, Layout>[] = []
+  let entries = 0
   function layout(keys: string[]) {
     const first = keys[0]!
-    const old = layouts.get(first)
-    if (old && old.keys.length === keys.length && keys.every((k, i) => k === old.keys[i])) return old
+    const old = layouts[keys.length]?.get(first)
+    if (old && keys.every((k, i) => k === old.keys[i])) return old
     const sorted = keys.slice()
     if (keys.every((k) => !/[^\x00-\x7F]/.test(k))) sorted.sort()
     else sorted.sort(compareKeys)
@@ -72,7 +87,11 @@ export function canonical(value: unknown): string {
       return (i ? ',' : '') + JSON.stringify(k) + ':'
     })
     const result = { keys, sorted, prefixes }
-    if (keys.length <= 128 && layouts.size < 256) layouts.set(first, result)
+    if (keys.length <= 128 && entries < 256) {
+      if (!old) entries++
+      const bucket = (layouts[keys.length] ??= new Map())
+      bucket.set(first, result)
+    }
     return result
   }
   function field(o: object, key: string): unknown {
@@ -89,6 +108,7 @@ export function canonical(value: unknown): string {
       return String(v)
     }
     check(typeof v === 'object' && !seen.has(v), 'INVALID_OR_CYCLIC_STATE')
+    if (snapshot && v === snapshot.part) return snapshot.text
     check(Object.getOwnPropertySymbols(v).length === 0, 'SYMBOL_KEY')
     seen.add(v)
     let result: string

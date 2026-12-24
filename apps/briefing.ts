@@ -1,5 +1,12 @@
 import type { Row, Point, ReadRules } from '../modules/tactics/api.js'
-import { nearestBridge, terrainSpeed, footprint, siteClear, withinBase } from '../modules/tactics/api.js'
+import {
+  CellMask as PlacementMask,
+  nearestBridge,
+  terrainSpeed,
+  footprint,
+  siteClear,
+  withinBase,
+} from '../modules/tactics/api.js'
 // Fixed terrain, advertised start slots and initial mineral and neutral sites are
 // common to both the mission briefing and the player minimap. No live occupiers,
 // live simulation objects, or opposing seat are supplied to a bot.
@@ -67,7 +74,7 @@ export function canPlace(
   player: number,
   type: string,
   at: Point,
-  blocked: Set<number>,
+  blocked: Pick<ReadonlySet<number>, 'has'>,
   visible?: Pick<ReadonlySet<number>, 'has'>,
 ) {
   const d = b.products[type]!
@@ -95,7 +102,36 @@ export function occupied(
   broken?: ReadonlySet<number>,
   rubble?: readonly (Point & { type: string })[],
 ) {
-  const blocked = new Set<number>(b.obstacles)
+  return markOccupied(new Set<number>(b.obstacles), b, rows, minerals, broken, rubble)
+}
+
+// Placement and staging try several independent layouts in the same
+// decision. Copying a bit per tile avoids rebuilding thousands of Set
+// entries. Keep occupied() for callers that need Set iteration order.
+export { PlacementMask }
+// Only fixed map obstacles belong in the shared template. Apply damage,
+// public rubble and live reservations to a private copy for each caller.
+const foundations = new WeakMap<readonly number[], { size: number; mask: PlacementMask }>()
+export function placementMask(...args: Parameters<typeof occupied>) {
+  const [b] = args
+  const size = b.width * b.tiles.length
+  const source = b.obstacles
+  const saved = foundations.get(source)
+  if (saved?.size === size) return markOccupied(saved.mask.copy(), ...args)
+  const mask = PlacementMask.empty(size)
+  for (const k of source) mask.add(k)
+  if (source.length >= 128 && Object.isFrozen(source))
+    foundations.set(source, { size, mask: mask.copy() })
+  return markOccupied(mask, ...args)
+}
+function markOccupied<T extends { add(k: number): void; delete(k: number): boolean }>(
+  blocked: T,
+  b: Briefing,
+  rows: readonly Row[],
+  minerals: Iterable<Point>,
+  broken?: ReadonlySet<number>,
+  rubble?: readonly (Point & { type: string })[],
+) {
   // Breached walls free cells. A collapsed bridge instead removes a route.
   if (broken) for (const k of broken) if (!blocked.delete(k)) blocked.add(k)
   for (const row of rows) {
@@ -103,8 +139,8 @@ export function occupied(
     const next = row.combat?.moving
     if (next) blocked.add(next.y * b.width + next.x)
     const size = b.products[row.type]!
-    if (size.width === 1 && size.height === 1) blocked.add(row.y * b.width + row.x)
-    else for (const p of footprint(row, size)) blocked.add(p.y * b.width + p.x)
+    for (let y = row.y; y < row.y + size.height; y++)
+      for (let x = row.x; x < row.x + size.width; x++) blocked.add(y * b.width + x)
   }
   for (const p of minerals) blocked.add(p.y * b.width + p.x)
   if (rubble)

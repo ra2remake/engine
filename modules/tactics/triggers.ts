@@ -229,30 +229,36 @@ export const victory = {
         reason: claims.size === 1 ? 'objective' : 'draw',
       }
     } else if (eliminate) {
-      const survivors = () =>
-        new Set(
-          [...w.entities()]
-            .filter((e) => {
-              if (!w.rules.strategy) return true
-              if (
-                !e.owner ||
-                e.parts.missile ||
-                e.parts.service?.wing ||
-                e.parts.service?.sortie?.caller ||
-                house(w, e.owner).eliminated
-              )
-                return false
-              const d = spec(w, e)
-              if (d.group === 'civilian' || tagged(w.rules, e.type, 'insignificant')) return false
-              return (
-                !w.rules.map.match!.shortGame ||
-                d.group === 'structure' ||
-                d.group === 'defense' ||
-                tagged(w.rules, e.type, 'mcv')
-              )
-            })
-            .map((e) => e.owner),
-        )
+      // Once a house has a qualifying survivor, further units cannot
+      // change this pass. Keep the original first-survivor order.
+      const survivors = () => {
+        const alive = new Set<number>()
+        for (const e of w.roster()) {
+          if (alive.has(e.owner)) continue
+          if (w.rules.strategy) {
+            if (
+              !e.owner ||
+              e.parts.missile ||
+              e.parts.service?.wing ||
+              e.parts.service?.sortie?.caller ||
+              house(w, e.owner).eliminated
+            )
+              continue
+            const d = spec(w, e)
+            if (d.group === 'civilian' || tagged(w.rules, e.type, 'insignificant')) continue
+            if (
+              w.rules.map.match!.shortGame &&
+              d.group !== 'structure' &&
+              d.group !== 'defense' &&
+              !tagged(w.rules, e.type, 'mcv')
+            )
+              continue
+          }
+          alive.add(e.owner)
+          if (w.rules.strategy && alive.size === players.length) break
+        }
+        return alive
+      }
       let alive = survivors()
       if (w.rules.strategy) {
         // A defeated house can take the last enemy building with it.

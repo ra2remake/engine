@@ -63,17 +63,21 @@ export function siteClear(
   if (at.x < 0 || at.y < 0 || at.x + d.width > map.width || at.y + d.height > map.tiles.length)
     return false
   const z = map.levels?.[at.y]?.[at.x]
-  for (const p of footprint(at, d)) {
-    const k = p.x + p.y * map.width,
-      cell = map.tiles[p.y]?.[p.x]
-    if (
-      !cell ||
-      !map.terrain[cell]?.[move] ||
-      blocked.has(k) ||
-      (visible && !visible.has(k)) ||
-      map.levels?.[p.y]?.[p.x] !== z
-    )
-      return false
+  for (let y = at.y; y < at.y + d.height; y++) {
+    const row = map.tiles[y],
+      levels = map.levels?.[y]
+    for (let x = at.x; x < at.x + d.width; x++) {
+      const k = x + y * map.width,
+        cell = row?.[x]
+      if (
+        !cell ||
+        !map.terrain[cell]?.[move] ||
+        blocked.has(k) ||
+        (visible && !visible.has(k)) ||
+        levels?.[x] !== z
+      )
+        return false
+    }
   }
   return true
 }

@@ -384,7 +384,9 @@ export function temporal(w: GameWorld, victim: Actor, advance: boolean) {
 export function statuses(w: GameWorld, grids: Map<number, Network>) {
   const eco = w.globals.economy!
   eco.hazards = eco.hazards.filter((h) => h.until > w.tick)
-  for (const e of w.entities()) {
+  const actors = w.roster()
+  for (const e of actors) {
+    if (!w.remains(actors, e)) continue
     const s = service(e)
     if (s.fear) updateFear(w, e)
     if (s.erasers) {
@@ -408,7 +410,7 @@ export function statuses(w: GameWorld, grids: Map<number, Network>) {
       const net = grids.get(e.owner)!
       if (net.low || !net.providers.has('robot-control')) s.disabledUntil = w.tick + 1
     }
-    if (tagged(w.rules, e.type, 'desolator') && s.deployed && w.tick >= (s.radiateAt ?? 0)) {
+    if (s.deployed && w.tick >= (s.radiateAt ?? 0) && tagged(w.rules, e.type, 'desolator')) {
       const gun = spec(w, e).alternate,
         def = w.rules.weapons[gun],
         cfg = w.rules.strategy!

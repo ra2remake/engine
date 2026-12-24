@@ -22,6 +22,7 @@ import {
   building,
   house,
   gridFor,
+  facilities,
   psychicSonar,
   center,
   nearActor,
@@ -86,12 +87,16 @@ function engages(w: GameWorld, e: Actor, target: Actor) {
   if (e.owner) return w.rules.map.match!.playersAttackNeutral || service(e).retaliation === target.id
   return true
 }
+// Power is stable during acquisition and during the firing pass only.
+// Outside those passes (commands, captures and impacts) read live power.
+type Spotters = (() => Vicinity) & { grid?: (id: number) => Network }
+
 export function canSee(
   w: GameWorld,
   owner: number,
   subject: ReadActor | Point,
   viewer?: ReadActor,
-  area?: () => Vicinity,
+  area?: Spotters,
   force = false,
 ): boolean {
   const target = 'parts' in subject ? subject : undefined
@@ -125,25 +130,34 @@ export function canSee(
   const masked = cover === 'tree'
   const hidden = target && (masked || concealed(w.rules, target, w.tick))
   const diving = !!target && tagged(w.rules, target.type, 'dive')
-  if (diving && owner && psychicSonar(w.rules, gridFor(w, owner), at)) return true
+  const grid = (id: number) => area?.grid?.(id) ?? gridFor(w, id)
+  if (diving && owner && psychicSonar(w.rules, grid(owner), at)) return true
   // The attacking unit is its own spotter for most direct shots. In a
   // firefight this avoids scanning every temporary flash from every gun.
   if (viewer && owner && viewer.owner === owner && !hidden && !diving) {
     const p = center(w.rules, viewer)
     if (distanceSquared(p, nearest(p, at, d)) <= (sightOf(w.rules, viewer) * CELL) ** 2) return true
   }
-  // Once the whole map is explored, only a live jammer can obscure
-  // a normal contact. The phase-local index includes all gap generators.
+  // An explored anchor already supplies ordinary vision unless an
+  // enemy gap field can reach it. Check that one cell before building
+  // a local spatial index or looking for another soldier's sight circle.
+  // A possible jam still needs live power and the full footprint below.
   if (
     !hidden &&
     owner &&
-    area &&
-    w.rules.map.match!.fogOfWar === false &&
-    w.rules.map.match!.explored &&
-    !house(w, owner).shroudedAt &&
-    !area().screens.length
-  )
-    return true
+    ((target && exploredCell(w.globals.economy!.exploration?.[owner], pointKey(w, at))) ||
+      (w.rules.map.match!.fogOfWar === false &&
+        w.rules.map.match!.explored &&
+        !house(w, owner).shroudedAt))
+  ) {
+    const jammed = facilities(w).screens.some(
+      (site) =>
+        site.owner &&
+        !allied(w.rules, owner, site.owner) &&
+        distanceSquared(center(w.rules, site), at) <= (spec(w, site).gapRadius * CELL) ** 2,
+    )
+    if (!jammed) return true
+  }
   const touches = (p: Point, width: number, height: number) =>
     at.x + d.width >= p.x && at.x <= p.x + width && at.y + d.height >= p.y && at.y <= p.y + height
   if (!diving || !submerged(target!, w.tick))
@@ -163,7 +177,7 @@ export function canSee(
     w.rules.strategy?.timing &&
     (masked || tagged(w.rules, target.type, 'stealth') || target.parts.service?.cloak)
   ) {
-    const observers = masked ? [] : (area?.().viewers(at) ?? Array.from(w.entities()))
+    const observers = masked ? [] : (area?.().viewers(at) ?? w.roster())
     return (
       sensorContact(w.rules, w.globals.economy!.detectors, owner, at, observers, masked) &&
       canSee(w, owner, at, viewer, area)
@@ -182,11 +196,7 @@ export function canSee(
         target,
         masked,
         !tagged(w.rules, ally.type, 'radar') ||
-          !!(
-            ally.owner &&
-            (ally.parts.service?.disabledUntil ?? 0) <= w.tick &&
-            !gridFor(w, ally.owner).low
-          ),
+          !!(ally.owner && (ally.parts.service?.disabledUntil ?? 0) <= w.tick && !grid(ally.owner).low),
         squared,
       )
     return squared <= (sightOf(w.rules, ally) * CELL) ** 2
@@ -218,9 +228,10 @@ export function canSee(
   // source of ordinary vision can be a different ally from the sonar.
   const located = () =>
     !hidden || masked || !w.rules.strategy?.timing || canSee(w, owner, at, viewer, area)
-  if (viewer && viewer.owner === owner && sees(viewer)) return located()
+  // Direct ordinary vision was already checked before temporary reveals.
+  if ((hidden || diving) && viewer && viewer.owner === owner && sees(viewer)) return located()
   const index = area?.()
-  const viewers = index?.viewers(at, d.width, d.height) ?? w.entities()
+  const viewers = index?.viewers(at, d.width, d.height) ?? w.roster()
   for (const ally of viewers) if (allied(w.rules, ally.owner, owner) && sees(ally)) return located()
   if (hidden) return false
   const match = w.rules.map.match!
@@ -234,7 +245,7 @@ export function canSee(
         break
       }
     }
-  for (const e of index?.launchers ?? w.entities())
+  for (const e of index?.launchers ?? w.roster())
     if (
       e.owner &&
       tagged(w.rules, e.type, 'superweapon') &&
@@ -243,11 +254,11 @@ export function canSee(
       return true
   if (!explored && house(w, owner).revealUntil <= w.tick) {
     let satellite = false
-    for (const ally of index?.satellites ?? w.entities())
+    for (const ally of index?.satellites ?? w.roster())
       if (
         ally.owner === owner &&
         tagged(w.rules, ally.type, 'satellite') &&
-        gridFor(w, ally.owner).providers.has('satellite')
+        grid(ally.owner).providers.has('satellite')
       ) {
         satellite = true
         break
@@ -257,7 +268,7 @@ export function canSee(
   // A building can straddle a gap field. Use the same visible footprint
   // as the observer, including the intersection of multiple gap fields.
   let cells: Point[] | undefined
-  for (const screen of index?.screens ?? w.entities()) {
+  for (const screen of index?.screens ?? w.roster()) {
     const jammer = spec(w, screen)
     if (
       !screen.owner ||
@@ -268,12 +279,12 @@ export function canSee(
       continue
     const origin = center(w.rules, screen),
       radius = (jammer.gapRadius * CELL) ** 2
-    if (distanceSquared(origin, nearest(origin, at, d)) > radius || gridFor(w, screen.owner).low) continue
+    if (distanceSquared(origin, nearest(origin, at, d)) > radius || grid(screen.owner).low) continue
     if (!cells) {
       const all =
         (match.fogOfWar === false && match.explored && !house(w, owner).shroudedAt) ||
         house(w, owner).revealUntil > w.tick ||
-        gridFor(w, owner).providers.has('satellite')
+        grid(owner).providers.has('satellite')
       cells = [...footprint(at, d)].filter((p) => all || exploredCell(memory, pointKey(w, p)))
     }
     cells = cells.filter((p) => distanceSquared(p, origin) > radius)
@@ -878,7 +889,7 @@ export function opportunityTarget(
 }
 
 function coilCharged(w: GameWorld, e: Actor) {
-  const n = chargers(w.rules, w.entities(), e, w.tick)
+  const n = chargers(w.rules, w.roster(), e, w.tick)
   // 0x44015B. Two troopers bypass a power outage. The stronger
   // secondary requires three in that case, or one with normal supply.
   return n >= 3 || (n >= 1 && !gridFor(w, e.owner).low)
@@ -995,13 +1006,18 @@ export function attackAllowed(w: GameWorld, e: Actor, target: Actor) {
       (order.kind === 'attack' && order.target === target.id && order.force === true))
   )
 }
-export function operational(w: GameWorld, e: Actor, currentGrid: (owner: number) => Network) {
-  const s = service(e),
-    d = spec(w, e)
+export function operational(
+  w: GameWorld,
+  e: Actor,
+  currentGrid: (owner: number) => Network,
+  d = spec(w, e),
+  unit = w.rules.units[e.type]!,
+) {
+  const s = service(e)
   if (
     (d.needsEngineer && !s.commissioned) ||
     (s.sortie && (!s.sortie.caller || s.sortie.returning)) ||
-    (s.factory && tagged(w.rules, e.type, 'worker')) ||
+    (s.factory && unit.tags.includes('worker')) ||
     s.frozenUntil > w.tick ||
     s.leap ||
     s.lift ||
@@ -1013,13 +1029,13 @@ export function operational(w: GameWorld, e: Actor, currentGrid: (owner: number)
   if (s.disabledUntil > w.tick || (d.ammo && s.ammo <= 0)) return false
   // Ordinary weapons do not need the house network. Defer the combat
   // phase's survey until a unit with a power dependency actually fires.
-  const robot = tagged(w.rules, e.type, 'robot')
+  const robot = unit.tags.includes('robot')
   if (!robot && !d.powered) return true
   const grid = currentGrid(e.owner)
   if (robot && (!grid.providers.has('robot-control') || grid.low)) return false
   return (
     !grid.low ||
-    (tagged(w.rules, e.type, 'overpowerable') && chargers(w.rules, w.entities(), e, w.tick) >= 2)
+    (tagged(w.rules, e.type, 'overpowerable') && chargers(w.rules, w.roster(), e, w.tick) >= 2)
   )
 }
 
@@ -1047,11 +1063,23 @@ export function finishApproach(w: GameWorld, e: Actor) {
   return true
 }
 
+// Per-type scan conditions depend only on the loaded rule set.
+type GuardType = {
+  unarmed: boolean
+  periodic: boolean
+  area: boolean
+}
+const guardTypes = new WeakMap<ReadRules, Map<string, GuardType>>()
 export function acquire(w: GameWorld, grids: Map<number, Network>) {
   const currentGrid = (owner: number) => grids.get(owner)!
+  let types = guardTypes.get(w.rules)
+  if (!types) {
+    types = new Map()
+    if (Object.isFrozen(w.rules)) guardTypes.set(w.rules, types)
+  }
   const contestants: Actor[] = []
   const owners = new Set<number>()
-  for (const e of w.entities()) {
+  for (const e of w.roster()) {
     if (e.parts.service?.estimatedHp !== undefined) refreshEstimate(e, w.tick)
     if (e.owner) owners.add(e.owner)
     if (e.owner || defends(w, e)) contestants.push(e)
@@ -1067,14 +1095,51 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
         break
       }
   let index: Vicinity | undefined
-  const area = () => (index ??= new Vicinity(w.rules, contestants))
+  // Production and assignments can change the network after the initial
+  // operations survey. Cache only the fresh sight checks in this pass.
+  const networks: Network[] = []
+  const area = Object.assign(() => (index ??= new Vicinity(w.rules, contestants)), {
+    grid: (owner: number) => (networks[owner] ??= gridFor(w, owner, facilities(w).combatPower)),
+  })
+  // Many guards in one base scan exactly the same sectors. Ownership
+  // cannot change during this pass. Keep candidate order and check all
+  // individual retaliation, visibility, damage and range rules below.
+  const hostile = new WeakMap<readonly Actor[], { owner: number; actors: Actor[] }>()
+  function opponentsIn(list: readonly Actor[], owner: number) {
+    const saved = hostile.get(list)
+    if (saved?.owner === owner) return saved.actors
+    const actors = list.filter((target) => !allied(w.rules, owner, target.owner))
+    hostile.set(list, { owner, actors })
+    return actors
+  }
   for (const e of contestants) {
     const s = service(e),
-      d = spec(w, e),
-      unit = w.rules.units[e.type]!
-    const order = e.parts.order,
+      unit = w.rules.units[e.type]!,
+      order = e.parts.order
+    if (!s.mission && e.parts.weapon.fireAt === null) {
+      // A move that cannot clear a guard or cancel a pending shot
+      // reaches the no-scanning branch without any other state change.
+      if (order.kind === 'move' && s.guard === undefined) continue
+      if (order.kind === 'idle') {
+        let guard = types.get(e.type)
+        if (!guard) {
+          guard = {
+            unarmed: !unit.weapons.length && !spec(w, e).secondary,
+            periodic:
+              !!unit.weapons.length &&
+              !unit.tags.includes('manual-fire') &&
+              !unit.tags.includes('charger'),
+            area: unit.tags.includes('default-area-guard'),
+          }
+          types.set(e.type, guard)
+        }
+        if (guard.unarmed && !s.passengers.length && s.guard === undefined) continue
+        if (s.scanAfter > w.tick && guard.periodic && (s.guard !== undefined || !guard.area)) continue
+      }
+    }
+    const d = spec(w, e),
       advance = s.mission?.kind === 'advance' ? s.mission : null
-    if (!operational(w, e, currentGrid)) {
+    if (!operational(w, e, currentGrid, d, unit)) {
       e.parts.weapon.fireAt = null
       continue
     }
@@ -1085,13 +1150,13 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       const target = w.get(order.target)
       if (
         target &&
+        s.blocked < 4 &&
         (!s.automatic ||
           canCharge(w.rules, e, target) ||
           ((s.guard || defends(w, target, e)) && engages(w, e, target))) &&
         attackAllowed(w, e, target) &&
         weaponChoice(w, e, target) &&
-        canSee(w, e.owner, target, e, area, order.force) &&
-        s.blocked < 4
+        canSee(w, e.owner, target, e, area, order.force)
       )
         continue
       if ((!target || service(target).infected) && finishApproach(w, e)) continue
@@ -1221,10 +1286,12 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
     let best: Actor | null = null,
       score = Infinity,
       reservation = ''
-    for (const target of hunt ? contestants : area().near(p, Math.floor(reach / CELL))) {
+    const nearby = hunt ? contestants : area().near(p, Math.floor(reach / CELL))
+    const filter = nearby.length >= 64 && s.chaosUntil <= w.tick
+    for (const target of filter ? opponentsIn(nearby, e.owner) : nearby) {
       if (
         e.id === target.id ||
-        (allied(w.rules, e.owner, target.owner) && s.chaosUntil <= w.tick) ||
+        (!filter && allied(w.rules, e.owner, target.owner) && s.chaosUntil <= w.tick) ||
         !engages(w, e, target)
       )
         continue

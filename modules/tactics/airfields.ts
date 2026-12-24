@@ -1,6 +1,6 @@
 import type { Actor, GameWorld, Point, ReadActor } from './model.js'
 import { position, same, stop, distanceSquared, terrainSpeed } from './model.js'
-import { footprint, house, pointKey, repairCost, service, spec, tagged } from './base.js'
+import { facilities, footprint, house, pointKey, repairCost, service, spec, tagged } from './base.js'
 import { blast } from './effects.js'
 import { injure } from './combat.js'
 import { advanceRack } from './fighter.js'
@@ -93,13 +93,12 @@ export function allocatePads(w: GameWorld) {
   }
   const planes: Actor[] = []
   const fields = new Map<number, { base: Actor; cells: Point[]; taken: Set<number>; docked: Actor[] }>()
-  for (const e of w.entities()) {
+  for (const e of facilities(w).air) {
     if (!e.owner) continue
     if (tagged(w.rules, e.type, 'airport-bound')) {
       advanceRack(w, e)
       planes.push(e)
-    } else if (spec(w, e).producers.includes('aircraft'))
-      fields.set(e.id, { base: e, cells: pads(w, e), taken: new Set(), docked: [] })
+    } else fields.set(e.id, { base: e, cells: pads(w, e), taken: new Set(), docked: [] })
   }
   const pending: Actor[] = []
   const standby = new Set<number>()

@@ -8,9 +8,41 @@ interface Patch {
   keys: number[]
 }
 
-// One production or harvesting phase. Growth and map events run outside
-// the phase. Depletion can remove cells while searching, so look up the
-// live deposit at the key, never a cached amount or an old field object.
+// Only simulation-owned tables are tracked. Snapshots and restored matches
+// start with no cache. Geometry survives amount changes, while a new or
+// exhausted cell invalidates the buckets for the next search.
+interface Table {
+  search?: DepositSearch
+  revision: object
+  surveyed?: object
+  changed: Set<number>
+}
+const tables = new WeakMap<object, Table>()
+export const depositRevision = (fields: object) => tables.get(fields)?.revision
+// Only an observer that has exactly the previous survey may use this
+// patch. A new observer, restored table or growth pass needs a full read.
+export function changedDeposits(fields: object, previous?: object) {
+  const entry = tables.get(fields)
+  if (!entry) return
+  const changes = previous && previous === entry.surveyed ? entry.changed : undefined
+  entry.changed = new Set()
+  entry.surveyed = entry.revision
+  return changes
+}
+export function depositsChanged(fields: object, key?: number) {
+  if (key === undefined) {
+    tables.delete(fields)
+    return
+  }
+  const entry = tables.get(fields)
+  if (!entry) return
+  if (!Object.hasOwn(fields, key)) delete entry.search
+  if (entry.surveyed) entry.changed.add(key)
+  entry.revision = {}
+}
+
+// Depletion can remove cells during a search. Always look up the live
+// deposit at the key, never a cached amount or an old field object.
 export class DepositSearch {
   #patches?: Patch[]
   constructor(
@@ -18,7 +50,13 @@ export class DepositSearch {
     private readonly fields: Readonly<Record<number, Point>>,
   ) {}
   static forPhase(w: GameWorld) {
-    return new DepositSearch(w.rules.map.width, w.globals.economy!.deposits)
+    const fields = w.globals.economy!.deposits
+    let entry = tables.get(fields)
+    if (!entry) {
+      entry = { revision: {}, changed: new Set() }
+      tables.set(fields, entry)
+    }
+    return (entry.search ??= new DepositSearch(w.rules.map.width, fields))
   }
   #group() {
     const width = this.width
@@ -36,11 +74,14 @@ export class DepositSearch {
   // Bounds are squared distances in cells. A tie can change the winner.
   visit(at: Point, limit: () => number, consider: (key: number) => void) {
     const patches = (this.#patches ??= this.#group())
-    const order = patches.map(({ x, y, keys }) => {
+    const maximum = limit()
+    const order: { keys: number[]; bound: number }[] = []
+    for (const { x, y, keys } of patches) {
       const dx = Math.max(0, x - at.x, at.x - x - size + 1)
       const dy = Math.max(0, y - at.y, at.y - y - size + 1)
-      return { keys, bound: dx * dx + dy * dy }
-    })
+      const bound = dx * dx + dy * dy
+      if (bound <= maximum) order.push({ keys, bound })
+    }
     order.sort((a, b) => a.bound - b.bound)
     for (const patch of order) {
       if (patch.bound > limit()) break

@@ -1,4 +1,5 @@
 import { mayCollect, money, placeCrate, unspecified } from './crates.js'
+import { depositsChanged } from './deposits.js'
 import { earnExperience } from './veterancy.js'
 import { transferBuilding } from './ownership.js'
 import { radiationSite } from './radiation.js'
@@ -140,6 +141,7 @@ function collect(w: GameWorld, e: Actor, type: number, p: Point, rolled: boolean
       break
     case 11: {
       const busy = occupiedCells(w)
+      depositsChanged(eco.deposits)
       for (const at of ring(p)) {
         const key = pointKey(w, at)
         if (!busy.has(key) && !eco.deposits[key] && terrainSpeed(w.rules, 'fertile', at))

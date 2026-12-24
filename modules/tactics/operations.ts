@@ -28,6 +28,7 @@ import {
   building,
   center,
   incomeInterval,
+  facilities,
   powerGrids,
   house,
   saleRefund,
@@ -44,7 +45,7 @@ import type { Network } from './base.js'
 import { detach, effect, injure } from './combat.js'
 import { owned, point, production, productionCommands } from './production.js'
 import { acquire, canSee, rank } from './targeting.js'
-import { approach, economy, navigate } from './harvest.js'
+import { approach, economy, navigate, ApproachTraffic } from './harvest.js'
 import { chargeKey, launch, resetCharge, specials } from './specials.js'
 
 export function action(w: GameWorld, e: Actor, b: Actor) {
@@ -433,7 +434,7 @@ function complete(w: GameWorld, e: Actor, b: Actor, kind: ReturnType<typeof acti
   detach(w, e)
   w.remove(e.id)
 }
-function assignments(w: GameWorld, e: Actor) {
+function assignments(w: GameWorld, e: Actor, traffic: ApproachTraffic) {
   const s = service(e),
     m = s.mission
   if (s.yielding || !m || m.kind === 'exit' || m.kind === 'gather' || m.kind === 'advance') return
@@ -445,6 +446,7 @@ function assignments(w: GameWorld, e: Actor) {
       return
     }
     s.mission = null
+    traffic.invalidate()
     disembark(w, e)
     return
   }
@@ -476,7 +478,7 @@ function assignments(w: GameWorld, e: Actor) {
     const at = position(b)
     if (crushable(w, e, b) && terrainSpeed(surface(w), w.rules.units[e.type]!.movement, at))
       navigate(e, at)
-    else if (!arrived(w, e, b)) approach(w, e, b)
+    else if (!arrived(w, e, b)) approach(w, e, b, false, false, traffic)
     else if (e.parts.order.kind === 'move' && !e.parts.motor.next) stop(e)
     return
   }
@@ -499,7 +501,7 @@ function assignments(w: GameWorld, e: Actor) {
     }
     if (m.waitingFor) {
       // Other members of the group walk around the footprint to wait.
-      if (!arrived(w, e, b)) approach(w, e, b, true, true)
+      if (!arrived(w, e, b)) approach(w, e, b, true, true, traffic)
       return
     }
   }
@@ -531,7 +533,7 @@ function assignments(w: GameWorld, e: Actor) {
       delete m.enterAt
       delete m.step
     }
-    approach(w, e, b, arrival === 'load' || arrival === 'grind')
+    approach(w, e, b, arrival === 'load' || arrival === 'grind', false, traffic)
     return
   }
   if (m.kind === 'enter') {
@@ -576,7 +578,10 @@ function assignments(w: GameWorld, e: Actor) {
       if (e.parts.order.kind === 'move') stop(e)
       return
     }
-    if (w.tick >= s.workAt) complete(w, e, b, arrival)
+    if (w.tick >= s.workAt) {
+      traffic.invalidate()
+      complete(w, e, b, arrival)
+    }
     return
   }
   if (m.kind !== 'service' || e.parts.order.kind !== 'attack') stop(e)
@@ -624,17 +629,15 @@ function assignments(w: GameWorld, e: Actor) {
         }
         navigate(e, exit)
       } else if (rally && terrainSpeed(surface(w), def.movement, rally)) navigate(e, rally)
-      else approach(w, e, b)
+      else approach(w, e, b, false, false, traffic)
     }
     s.workAt = w.tick + w.rules.strategy!.unitRepairDelay
   }
 }
 function chargeAbilities(w: GameWorld, grids: Map<number, Network>) {
   const clocks = new Map<string, Actor[]>()
-  for (const e of w.entities()) {
-    if (!e.owner || e.parts.missile) continue
-    const d = spec(w, e)
-    if (!(d.special || d.abilityKey) || (service(e).buildUntil ?? 0) > w.tick) continue
+  for (const e of facilities(w).abilities) {
+    if (!e.owner || e.parts.missile || (service(e).buildUntil ?? 0) > w.tick) continue
     const key = e.owner + ':' + chargeKey(w, e)
     const group = clocks.get(key)
     if (group) group.push(e)
@@ -669,7 +672,7 @@ function chargeAbilities(w: GameWorld, grids: Map<number, Network>) {
   }
 }
 
-function benefits(w: GameWorld, e: Actor, grid: Network) {
+function benefits(w: GameWorld, e: Actor, grid: Network | undefined, medics: boolean) {
   const s = service(e),
     d = spec(w, e)
   if (d.income && (!d.needsEngineer || s.commissioned) && w.tick >= s.paidAt) {
@@ -682,13 +685,15 @@ function benefits(w: GameWorld, e: Actor, grid: Network) {
   }
   const policy = w.rules.strategy!
   const provider =
+      grid &&
       (grid.providers.has('hospital') || grid.providers.has('workshop')) &&
+      e.parts.health.hp < w.rules.units[e.type]!.hp &&
       careProvider(d, w.rules.units[e.type]!.tags),
     infantry = provider === 'hospital'
   if (
     provider &&
+    grid &&
     grid.providers.has(provider) &&
-    e.parts.health.hp < w.rules.units[e.type]!.hp &&
     w.tick % (infantry ? policy.hospitalDelay : policy.workshopDelay) === 0
   ) {
     s.healedAt = w.tick + 1
@@ -697,7 +702,7 @@ function benefits(w: GameWorld, e: Actor, grid: Network) {
       e.parts.health.hp + grid.care[provider] * (infantry ? policy.hospitalHeal : policy.workshopHeal),
     )
   }
-  if (w.tick % 15 === 0 && tagged(w.rules, e.type, 'medic')) {
+  if (medics && tagged(w.rules, e.type, 'medic')) {
     for (const u of w.entities())
       if (
         u.owner === e.owner &&
@@ -727,29 +732,38 @@ export const operations: System<Tactics> = {
     allocatePads(w)
     economy(w)
     chargeAbilities(w, grids)
-    for (const e of w.entities()) {
-      if (!e.owner || e.parts.missile || service(e).lift) continue
-      const wing = service(e).wing
+    const traffic = new ApproachTraffic()
+    const policy = w.rules.strategy!
+    const care = w.tick % policy.hospitalDelay === 0 || w.tick % policy.workshopDelay === 0
+    const medics = w.tick % 15 === 0
+    const actors = w.roster()
+    for (const e of actors) {
+      if (!w.remains(actors, e)) continue
+      if (!e.owner || e.parts.missile) continue
+      const s = service(e)
+      if (s.lift) continue
+      const wing = s.wing
       if (
         !wing &&
-        service(e).parked &&
+        s.parked &&
         e.parts.order.kind !== 'idle' &&
         tagged(w.rules, e.type, 'carrier-plane')
-      )
-        service(e).parked = false
+      ) {
+        traffic.invalidate()
+        s.parked = false
+      }
       if (wing && w.get(wing.carrier)?.owner !== e.owner) {
         w.remove(e.id)
         continue
       }
-      if (service(e).frozenUntil > w.tick) {
-        const state = service(e)
-        if (spec(w, e).income && state.paidAt) state.paidAt++
+      if (s.frozenUntil > w.tick) {
+        if (s.paidAt && spec(w, e).income) s.paidAt++
         continue
       }
-      if (service(e).hangar) updateHangar(w, e)
-      benefits(w, e, grids.get(e.owner)!)
-      const s = service(e),
-        aboard = s.passengers[0]
+      if (s.hangar) updateHangar(w, e)
+      if (medics || care || spec(w, e).income)
+        benefits(w, e, care ? grids.get(e.owner) : undefined, medics)
+      const aboard = s.passengers[0]
       if (
         s.guard &&
         !s.mission &&
@@ -771,11 +785,11 @@ export const operations: System<Tactics> = {
           s.workAt = w.tick
         } else delete s.guard
       }
-      if (s.mission) assignments(w, e)
+      if (s.mission) assignments(w, e, traffic)
     }
     supplies(w)
     specials(w)
-    for (const e of w.entities()) {
+    for (const e of w.roster()) {
       if (!e.parts.missile) continue
       const { x, y } = missilePosition(w.rules, e, w.tick)
       // The launch rail and turn can extend beyond the edge of the board.
