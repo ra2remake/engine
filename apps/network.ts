@@ -47,7 +47,7 @@ export interface ViewGrant {
   choices: number[]
   readOnly: boolean
 }
-export const defaultPort = 4180
+export const defaultPort = 3021
 export type ModRef = LockedPackage
 export function modRef(pack: Pack, network: unknown = 0): ModRef {
   const { presentation: _, ...rules } = pack
