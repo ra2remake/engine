@@ -870,12 +870,12 @@ export function opportunityTarget(
 ) {
   if (!set) return
   const range = scanRange ?? maximumRange(w, set)
-  for (const enemy of area().ordered(at, Math.ceil(range / CELL))) {
-    if (!engages(w, e, enemy) || allied(w.rules, e.owner, enemy.owner) || !defends(w, enemy)) continue
+  const eligible = (enemy: Actor) => {
+    if (!engages(w, e, enemy) || allied(w.rules, e.owner, enemy.owner) || !defends(w, enemy)) return false
     const dist = distanceSquared(at, nearActor(w, at, enemy))
-    if (dist > range ** 2) continue
+    if (dist > range ** 2) return false
     const choice = choose(w, e, enemy, set)
-    if (
+    return (
       choice &&
       automaticTarget(w, e, enemy, choice) &&
       choice.meta.effect !== 'tractor' &&
@@ -883,8 +883,13 @@ export function opportunityTarget(
       dist <= choice.range ** 2 &&
       canSee(w, e.owner, enemy, e, area)
     )
-      return enemy
   }
+  // Keep a valid contact during a turret pivot without rebuilding the
+  // sorted vicinity every tick. Riders track their own contacts separately.
+  const last = scanRange === undefined && service(e).lastTarget
+  const previous = last && w.get(last)
+  if (previous && eligible(previous)) return previous
+  for (const enemy of area().ordered(at, Math.ceil(range / CELL))) if (eligible(enemy)) return enemy
   return undefined
 }
 
@@ -945,8 +950,19 @@ export function mountedGuns(w: GameWorld, e: Actor, area: () => Vicinity) {
   const commanded = order.kind === 'attack' ? w.get(order.target) : undefined
   const at = movingCenter(w, e)
   return crew.map((load) => {
-    if (load.seat < 0)
-      return { load, target: commanded, choice: commanded && chooseGun(w, e, commanded, load) }
+    if (load.seat < 0) {
+      let target = commanded
+      if (
+        order.kind === 'move' &&
+        s.scanAfter <= w.tick &&
+        tagged(w.rules, e.type, 'opportunity') &&
+        !tagged(w.rules, e.type, 'manual-fire')
+      ) {
+        target = opportunityTarget(w, e, area, load, undefined, at)
+        s.scanAfter = w.tick + (target ? 1 : 6)
+      }
+      return { load, target, choice: target && chooseGun(w, e, target, load) }
+    }
     const rider = s.passengers[load.seat]!
     const state = (rider.gun ??= { readyAt: 0, fireAt: null, burst: 0, heat: 0, lastTarget: 0 })
     const distance = (v: Actor) => distanceSquared(at, nearActor(w, at, v))

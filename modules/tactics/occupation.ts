@@ -16,6 +16,7 @@ import {
   facilities,
   hasFoundation,
   intactObstacle,
+  lightWall,
   footprint,
   pointKey,
   service,
@@ -23,6 +24,8 @@ import {
   tagged,
   ring,
 } from './base.js'
+import { damageObstacle } from './walls.js'
+import { movingCenter } from './travel.js'
 import { injure, effect } from './combat.js'
 
 const slots = [2, 4, 3]
@@ -280,7 +283,8 @@ export class Occupation {
   obstacles(e: Actor, formation = false): Obstacles {
     const w = this.w
     if (w.rules.units[e.type]!.movement === 'air') return this.air
-    const infantry = spec(w, e).group === 'infantry',
+    const vehicle = spec(w, e).group === 'vehicle',
+      infantry = spec(w, e).group === 'infantry',
       crusher = tagged(w.rules, e.type, 'crusher')
     const s = service(e)
     // The ramp is private to the newborn vehicle until it crosses the door.
@@ -306,7 +310,7 @@ export class Occupation {
         ? s.factory
         : 0
     const boxes = mayCollect(w, e.owner) ? undefined : w.globals.economy!.crates
-    if (!boxes && !infantry && !crusher && !leaving && !entering) return this.ground
+    if (!boxes && !vehicle && !infantry && !crusher && !leaving && !entering) return this.ground
     // Most checks concern just one cached step and its two corners.
     // Enumerate the full mask only when a new path is actually needed.
     const { ground, small, aprons, driveways } = this
@@ -323,14 +327,22 @@ export class Occupation {
             list.some((a) => a.owner !== e.owner || service(a).factory !== site))
         )
       if (site !== undefined) return (site !== leaving && site !== entering) || !!list
-      if (!list) return true
+      if (!list) return !(vehicle && lightWall(w, k) && intactObstacle(w, k))
       if (
         infantry &&
         list.length < slots.length &&
         list.every((r) => r.owner === e.owner && spec(w, r).group === 'infantry')
       )
         return false
-      return !crusher || !list.every((r) => crushable(w, e, r))
+      return (
+        !crusher ||
+        !list.every(
+          (r) =>
+            crushable(w, e, r) &&
+            (spec(w, r).group !== 'vehicle' ||
+              distanceSquared(position(r), movingCenter(w, r)) <= (CELL / 4) ** 2),
+        )
+      )
     }
     const host = mine ? w.get(mine) : undefined
     const west =
@@ -396,6 +408,10 @@ export class Occupation {
       this.air.add(key)
       e.parts.position = next
       return
+    }
+    if (!next.under && lightWall(w, key) && spec(w, e).group === 'vehicle') {
+      const wall = w.rules.map.match!.obstacles[key]!
+      damageObstacle(w, next, w.rules.units[wall]!.hp, e.id, false)
     }
     const dest = this.small.get(key) ?? []
     for (const victim of dest)

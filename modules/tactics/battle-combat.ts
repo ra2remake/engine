@@ -160,7 +160,7 @@ function fire(
   // An existing attack uses the track position even without that flag.
   // This lets a drone jump or a squid grab before crossing a full tile.
   const moving =
-    !mount &&
+    !rider &&
     d.driveSteps &&
     w.rules.strategy!.timing &&
     (e.parts.motor.next || s.halt) &&
@@ -180,11 +180,11 @@ function fire(
     s.scanAfter <= w.tick
   ) {
     target = opportunityTarget(w, e, area, undefined, undefined, moving)
-    // Keep a moving miner's gun tracking through the entire pivot. Resetting
-    // it to the route bearing between scans can prevent every broadside.
-    const miner = def.tags.includes('miner')
-    if (miner && !target) returnTurret(w, e)
-    s.scanAfter = w.tick + (target && miner ? 1 : 6)
+    // Keep tracking through the pivot instead of pointing the turret
+    // back along the route between scans.
+    const tracking = d.group === 'vehicle'
+    if (tracking && !target) returnTurret(w, e)
+    s.scanAfter = w.tick + (target && tracking ? 1 : 6)
   }
   // A linked disc maintains its explicit building order, then guards
   // locally with its primary. A guard shot must never move the disc.
@@ -356,7 +356,10 @@ function fire(
       ? movingCenter(w, target)
       : aim
   // A passenger never rotates or delays the chassis.
-  if (!rider) {
+  if (
+    !rider &&
+    !(order.kind === 'move' && !turret && d.group === 'vehicle' && def.tags.includes('opportunity'))
+  ) {
     const housed = tank && w.rules.strategy!.products[tank.type]!
     if (housed && housed.turnRate && s.bunker) {
       if (!s.turret)
@@ -1434,7 +1437,7 @@ export const battleCombat: System<Tactics> = {
           (order.kind === 'move' &&
             e.parts.service &&
             tagged(w.rules, e.type, 'turret') &&
-            !(tagged(w.rules, e.type, 'miner') && tagged(w.rules, e.type, 'opportunity')))
+            !(tagged(w.rules, e.type, 'opportunity') && spec(w, e).group === 'vehicle'))
         )
           returnTurret(w, e)
         const mounts = order.kind === 'bombard' ? undefined : mountedGuns(w, e, spotters)

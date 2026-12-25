@@ -156,6 +156,10 @@ export function brokenDeck(w: GameWorld) {
   gapsByDeck.set(damage, Object.freeze(keys))
   return keys
 }
+export function lightWall(w: GameWorld, k: number) {
+  const type = w.rules.map.match!.obstacles[k]
+  return !!type && tagged(w.rules, type, 'light-wall')
+}
 export function intactObstacle(w: GameWorld, k: number) {
   const type = w.rules.map.match!.obstacles[k]
   const harm = w.globals.economy!.wallDamage[k]

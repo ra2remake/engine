@@ -1,3 +1,4 @@
+import { movingDistance } from './trajectory.js'
 import { movingCenter } from './travel.js'
 import { collectSupplies } from './environment.js'
 import { bendHull, bendTrack, nextBend } from './drive.js'
@@ -40,6 +41,7 @@ import {
 import {
   surface,
   intactObstacle,
+  lightWall,
   brokenDeck,
   center,
   level,
@@ -162,7 +164,7 @@ function destination(w: GameWorld, e: Actor, c: Command) {
   if (
     terrainSpeed(surface(w), move, at) &&
     (move === 'air' ||
-      (!intactObstacle(w, key) &&
+      ((!intactObstacle(w, key) || (spec(w, e).group === 'vehicle' && lightWall(w, key))) &&
         !(
           w.rules.map.match!.bridges[key] &&
           !w.rules.map.match!.underDeck?.[key] &&
@@ -273,19 +275,19 @@ function order(w: GameWorld, c: Command) {
     if (!def.speed || !target || e.id === target.id || !canSee(w, e.owner, target))
       return 'INVALID_TARGET'
     if (s.mission?.kind === 'escort' && s.mission.target === target.id) return null
-    stop(e)
+    haltForAttack(e)
     if (s.deployed && w.rules.strategy!.timing) changeDeployment(s, spec(w, e), w.tick, true)
     s.deployed = false
     s.blocked = 0
     s.mission = { kind: 'escort', target: target.id }
   } else if (c.type === 'order:guard') {
-    stop(e)
+    haltForAttack(e)
     s.mission = null
     s.guard = true
     s.scanAfter = w.tick
     s.blocked = 0
   } else if (c.type === 'order:stop') {
-    stop(e)
+    haltForAttack(e)
     s.mission = null
     s.blocked = 0
     delete s.oreTarget
@@ -306,6 +308,7 @@ function order(w: GameWorld, c: Command) {
     delete s.oreTarget
     s.mission = advance ? { kind: 'advance', target: at } : null
     navigate(e, at)
+    if (tagged(w.rules, e.type, 'opportunity')) s.scanAfter = w.tick
   }
   return null
 }
@@ -346,6 +349,17 @@ function goal(w: GameWorld, e: Actor) {
   const walk = service(e).walk
   const distance = targetDistanceSquared(w, from, target, at)
   let range = choice.range
+  const halt = service(e).halt
+  if (halt && spec(w, e).driveSteps && w.rules.strategy?.timing) {
+    const current = movingCenter(w, e)
+    const actual = choice.air
+      ? targetDistanceSquared(w, current, target, at)
+      : movingDistance(current, at, !!choice.meta.cellRangefinding) ** 2
+    if (actual <= range ** 2) return
+    // The reserved cell may still be in range when its vehicle has
+    // driven too far away. Back up along the partial edge until it can fire.
+    if (distance <= range ** 2) return { at, range, back: true }
+  }
   if (
     walk &&
     walk.slot &&
@@ -730,6 +744,11 @@ export const navigation: System<Tactics> = {
       const end = goal(w, e),
         motor = e.parts.motor,
         p = position(e)
+      if (end?.back && s.halt) {
+        s.halt.credit -= Math.max(1, unit.speed)
+        if (s.halt.credit <= 0) delete s.halt
+        continue
+      }
       if (end?.drain) {
         const site = end.drain,
           d = spec(w, site),
@@ -842,12 +861,27 @@ export const navigation: System<Tactics> = {
         continue
       }
       const next = route(w, e, end.at, end.range, occupation)
-      e.parts.weapon.fireAt = null
+      if (e.parts.order.kind !== 'move' || !unit.tags.includes('opportunity'))
+        e.parts.weapon.fireAt = null
       if (next && !occupation.claim(e, routeKey(w.rules.map.width, w.rules.map.height, next))) {
         // Keep the route while the winner enters this cell. Replan
         // around an actual occupant, never chase the other truck's turn.
         s.retryAt = w.tick + 4
         continue
+      }
+      // An occupied edge may become impassable while approaching a moving
+      // target. Retrace that partial edge before taking a different heading.
+      if (
+        motor.next &&
+        motor.credit &&
+        (!next || !same(motor.next, next)) &&
+        e.parts.motor === motor &&
+        spec(w, e).driveSteps &&
+        terrainSpeed(surface(w), unit.movement, motor.next)
+      ) {
+        delete s.driveTurn
+        motor.credit = Math.max(0, motor.credit - unit.speed)
+        if (motor.credit) continue
       }
       if (!next) {
         delete s.driveTurn
@@ -886,7 +920,7 @@ export const navigation: System<Tactics> = {
         // An initial 96/256 turn at ROT=5 costs 19 stationary frames.
         const drifting = unit.movement === 'hover' && w.rules.strategy!.timing?.hover
         if (!drifting && (w.rules.strategy!.timing ? Math.abs(delta) >= rate : delta !== 0)) {
-          motor.next = null
+          if (!motor.credit) motor.next = null
           continue
         }
       } else s.facing = heading
@@ -977,6 +1011,17 @@ export const navigation: System<Tactics> = {
           if (completed < 0) s.driveCarry = completed
           else delete s.driveCarry
           motor.credit = Math.round((Math.max(0, completed) * length) / track)
+          continue
+        }
+        // Show a complete overlap before committing a vehicle crush. The
+        // victim keeps its cell and can still drive clear on this tick.
+        if (
+          unit.tags.includes('omnicrusher') &&
+          motor.credit < cost &&
+          occupation.small.get(pointKey(w, next))?.some((v) => spec(w, v).group === 'vehicle')
+        ) {
+          motor.credit = cost
+          delete s.driveCarry
           continue
         }
         s.driveCarry = completed - required

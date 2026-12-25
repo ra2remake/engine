@@ -11,7 +11,7 @@ import { missilePosition, type MissilePose } from './trajectory.js'
 import { observedTravel } from './travel.js'
 export { observedTravel } from './travel.js'
 import { sensorContact } from './detection.js'
-import { submerged, disguise, concealed } from './disguise.js'
+import { submerged, disguise, concealed, cloakState } from './disguise.js'
 import { building, unitLane } from './foundation.js'
 import { allied } from './model.js'
 import type { House, Field, Mission, BuildJob, Lane } from './strategy.js'
@@ -59,6 +59,7 @@ export interface Row extends Point {
     camouflaged?: true
     surfaced?: true
     diving?: true
+    diveDepth?: number
     bomb?: true
     c4?: true
     landing?: number
@@ -84,6 +85,7 @@ export interface Row extends Point {
     facing: number
     rank: number
     passengers: number
+    occupiedSlots?: number
     exposedVehicle?: string
     bunker?: import('./bunker.js').BunkerEntry
     deployed: boolean
@@ -1592,7 +1594,36 @@ function project(
       if (profile.dive) {
         if (submerged(e, now)) combat.diving = true
         else combat.surfaced = true
+        // The visible portion of a dive lasts half the cloak stages.
+        // Sonar and targeting still use the simulation's visibility state.
+        if (rules.strategy?.timing && status.surfacedUntil !== undefined) {
+          const phase = cloakState(e, now),
+            stages = rules.strategy.cloakingStages ?? 9,
+            speed = d.cloakingSpeed ?? 1
+          const depth =
+            phase === 2
+              ? 1
+              : phase === 0
+                ? 0
+                : phase === 3
+                  ? (status.revealedAt! - now) / Math.max(1, (stages - 1) * speed)
+                  : 1 - (status.surfacedUntil - now) / Math.max(1, Math.ceil(stages / 2) * speed)
+          combat.diveDepth = Math.max(0, Math.min(100, Math.round(100 * depth)))
+        }
       } else if (profile.submerged && weapon.readyAt > now) combat.surfaced = true
+      // Vehicles may take several slots. Only the aggregate is public.
+      if (
+        status.passengers.length &&
+        !tags.includes('bio') &&
+        !tags.includes('unit-absorb') &&
+        !tags.includes('tankbunker')
+      ) {
+        const used = status.passengers.reduce(
+          (sum, rider) => sum + rules.strategy!.products[rider.type]!.size,
+          0,
+        )
+        if (used !== status.passengers.length) combat.occupiedSlots = used
+      }
       if (status.passengers[0] && tags.includes('tankbunker')) {
         combat.exposedVehicle = status.passengers[0].type
         const gate = status.bunker
@@ -1666,13 +1697,7 @@ function project(
         if (status.passengers.length) {
           detail.firstPassenger = status.passengers[0]!.type
           detail.crew = status.passengers.map(({ type, xp }) => ({ type, xp }))
-          detail.used =
-            tags.includes('bio') || tags.includes('unit-absorb')
-              ? status.passengers.length
-              : status.passengers.reduce(
-                  (sum, rider) => sum + rules.strategy!.products[rider.type]!.size,
-                  0,
-                )
+          detail.used = combat.occupiedSlots ?? status.passengers.length
         }
         if (status.plan)
           detail.plan = [

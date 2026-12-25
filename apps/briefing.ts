@@ -58,6 +58,7 @@ export function knownPassable(
   movement: string,
   at: Point,
   broken: ReadonlySet<number>,
+  vehicle = false,
 ) {
   const cell = at.y * rules.map.width + at.x
   const base = broken.has(cell) && rules.map.match?.underDeck?.[cell]
@@ -66,7 +67,9 @@ export function knownPassable(
   if (movement === 'air') return true
   const { width, match } = rules.map
   const k = at.y * width + at.x
-  return !(broken.has(k) ? match!.bridges[k] : match!.obstacles[k])
+  if (broken.has(k)) return !match!.bridges[k]
+  const wall = match!.obstacles[k]
+  return !wall || (vehicle && rules.units[wall]!.tags.includes('light-wall'))
 }
 export function canPlace(
   b: Briefing,

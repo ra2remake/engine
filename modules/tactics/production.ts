@@ -298,10 +298,23 @@ function awaitingEvacuation(w: GameWorld, e: Actor) {
   )
 }
 
+function releaseBonus(w: GameWorld, e: Actor, search?: DepositSearch, vacated = false) {
+  const s = service(e)
+  if (s.initialized) return
+  const d = spec(w, e)
+  if (d.bonus) {
+    const exit = findExit(w, position(e), d.bonus, d, 3, 0, search) ?? (vacated ? position(e) : null)
+    if (!exit) return
+    emitUnit(w, e.owner, d.bonus, exit)
+  }
+  s.initialized = true
+}
 function finalizeSale(w: GameWorld, e: Actor, amount: number) {
   const owner = e.owner
   house(w, owner).credits += amount
   w.remove(e.id)
+  // A sealed exit can use the newly vacated refinery foundation.
+  releaseBonus(w, e, undefined, true)
   w.emit('building:sold', { unit: e.type, owner, amount, ...position(e) })
 }
 
@@ -353,6 +366,7 @@ function unitCommand(w: GameWorld, c: Command) {
     // before the original crew found a legal exit.
     if (awaitingEvacuation(w, e)) return 'EXIT_BLOCKED'
     const amount = saleRefund(w.rules, e, gridFor(w, e.owner))
+    releaseBonus(w, e)
     disembark(w, e, false)
     detach(w, e)
     if (d.sellDelay) {
@@ -621,14 +635,8 @@ export function production(w: GameWorld, grids: Map<number, Network>) {
     if (s.initialized && !s.repairing && !w.rules.map.match!.autoRepair) continue
     const d = spec(w, e)
     if (!s.initialized) {
-      if (d.bonus) {
-        deposits ??= DepositSearch.forPhase(w)
-        const exit = findExit(w, position(e), d.bonus, d, 3, 0, deposits)
-        if (exit) {
-          emitUnit(w, e.owner, d.bonus, exit)
-          s.initialized = true
-        }
-      } else s.initialized = true
+      if (d.bonus) deposits ??= DepositSearch.forPhase(w)
+      releaseBonus(w, e, deposits)
     }
     const automatic = w.rules.map.match!.autoRepair && d.repairable && building(d)
     if (!s.repairing && !automatic) continue
