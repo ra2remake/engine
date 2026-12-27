@@ -11,6 +11,16 @@ import {
 
 export { regions, staticRegions, reachable, partition, canApproach } from './connectivity.js'
 
+// The bot planner can run the same search on public terrain and its
+// own observations without a simulation, spawn list or hidden rules.
+type PathTerrain = {
+  terrain: ReadRules['terrain']
+  map: Pick<ReadRules['map'], 'width' | 'height' | 'tiles' | 'diagonal' | 'levels'> & {
+    match?: Pick<NonNullable<ReadRules['map']['match']>, 'underDeck'>
+  }
+  strategy?: Pick<NonNullable<ReadRules['strategy']>, 'timing'>
+}
+
 export interface Obstacles extends Iterable<number> {
   has(key: number): boolean
   /** Identical reservations during one movement phase, retired at the first change. */
@@ -121,7 +131,7 @@ interface Approach {
 // The padded impassable ring makes each expansion a few direct array reads.
 // Indices still increase in row-major order, preserving the tie-break rule.
 // All search state is scratch data. None is consulted before initialization.
-function grid(rules: ReadRules, movement: string) {
+function grid(rules: PathTerrain, movement: string) {
   const { width, height, tiles } = rules.map
   const stride = width + 2,
     lower = passages(tiles, rules.map.levels, rules.map.match?.underDeck, movement, rules.terrain),
@@ -203,11 +213,11 @@ function searchBuffers(size: number) {
   }
 }
 type Buffers = ReturnType<typeof searchBuffers>
-const buffers = new WeakMap<ReadRules, Buffers>()
+const buffers = new WeakMap<PathTerrain, Buffers>()
 
 type Grid = ReturnType<typeof grid>
-const grids = new WeakMap<ReadRules, Map<string, Grid>>()
-function workspace(rules: ReadRules, movement: string) {
+const grids = new WeakMap<PathTerrain, Map<string, Grid>>()
+function workspace(rules: PathTerrain, movement: string) {
   if (!Object.isFrozen(rules)) return grid(rules, movement)
   let gridsForMap = grids.get(rules)
   if (!gridsForMap) grids.set(rules, (gridsForMap = new Map()))
@@ -612,7 +622,7 @@ function unobstructed(
 // A box enclosing the weapon radius is an admissible A* lower bound. The
 // goal itself uses exact squared distance. Equal f, h resolve by cell index.
 export function findPath(
-  rules: ReadRules,
+  rules: PathTerrain,
   from: Point,
   to: Point,
   movement: string,
@@ -644,7 +654,7 @@ export function findPath(
 }
 
 function route(
-  rules: ReadRules,
+  rules: PathTerrain,
   from: Point,
   to: Point,
   movement: string,

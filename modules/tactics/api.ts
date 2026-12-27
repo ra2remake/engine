@@ -20,12 +20,13 @@ export {
   firingCycle,
 } from './strategy.js'
 export { terrainSpeed, allied, CELL, PARACHUTE_TICKS } from './model.js'
-export { regions, staticRegions } from './path.js'
+export { findPath, regions, staticRegions } from './path.js'
 export { changedAmounts } from './survey.js'
 export {
   acceptsRally,
   unitLane,
   driveable,
+  repairBay,
   rampTurns,
   building,
   footprint,

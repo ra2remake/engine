@@ -105,7 +105,7 @@ export class UniformDistances {
 // Ignore all obstacles except one long blocked interval. Costs to its
 // closest possible opening from either side give two lower bounds.
 export function crossingBound(
-  map: ReadRules['map'],
+  map: Pick<ReadRules['map'], 'width' | 'height' | 'diagonal'>,
   from: Point,
   to: Point,
   open: (k: number) => boolean,
@@ -161,7 +161,7 @@ interface Goal extends Point {
 // actually be reached, use their exact coordinates for an extra bound.
 // firstOnly suffices to reject a larger, completely blocked firing area.
 export function destinations(
-  map: ReadRules['map'],
+  map: Pick<ReadRules['map'], 'width' | 'height'>,
   to: Point,
   range: number,
   start: number,
