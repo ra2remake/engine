@@ -15,6 +15,8 @@ export interface Battlefield {
   /** Declarative additions scoped to this map, applied after enabled MODs. */
   extension?: import('../packages/content/index.js').Pack
   lobby?: import('./lobby.js').LobbyRules
+  /** Authored bases, unit waves and time-based production tiers. */
+  front?: Fields
   zones?: Fields
   tiles: string[]
   levels: string[]

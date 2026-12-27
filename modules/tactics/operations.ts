@@ -1,4 +1,5 @@
 import { admitCrew, infantryPost } from './garrison.js'
+import { updateFront } from './front.js'
 import { boardBunker } from './bunker.js'
 import { entryDuration } from './walking.js'
 import { updateHangar } from './carrier.js'
@@ -755,6 +756,7 @@ export const operations: System<Tactics> = {
   version: '12',
   after: ['strategy:plans'],
   update(w) {
+    if (w.rules.map.match?.front) updateFront(w)
     const grids = powerGrids(w)
     statuses(w, grids)
     production(w, grids)

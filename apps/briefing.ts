@@ -24,6 +24,22 @@ export function briefing(rules: ReadRules) {
     weapons: strategy?.weapons ?? empty,
     obstacles: Object.keys(match?.obstacles ?? empty).map(Number),
     teams: match?.teams ?? empty,
+    // Lane objectives are public initial map sites. Current ownership,
+    // damage and destruction still have to be scouted.
+    ...(match?.front
+      ? {
+          front: {
+            ...match.front,
+            objectives: spawns
+              .filter(
+                (s) =>
+                  match.front!.bases.some((b) => b.owner === s.owner) &&
+                  ['structure', 'defense'].includes(strategy!.products[s.type]!.group),
+              )
+              .map(({ x, y, owner }) => ({ x, y, owner })),
+          },
+        }
+      : {}),
     allyBase: match?.allyBase !== false,
     refund: strategy?.refund ?? 50,
     bridgeStrength: strategy?.bridgeStrength ?? 0,

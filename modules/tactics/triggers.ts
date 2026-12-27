@@ -233,6 +233,19 @@ export const victory = {
       // change this pass. Keep the original first-survivor order.
       const survivors = () => {
         const alive = new Set<number>()
+        const front = w.rules.map.match?.front
+        if (front) {
+          // A whole team survives exactly as long as one of its base buildings.
+          // Player depots, captured sites and surviving troops never count.
+          for (const e of w.roster()) {
+            if (!e.owner || alive.has(e.owner) || !front.bases.some((b) => b.owner === e.owner)) continue
+            const group = spec(w, e).group
+            if (group === 'structure' || group === 'defense')
+              for (const id of players) if (allied(w.rules, id, e.owner)) alive.add(id)
+            if (alive.size === players.length) break
+          }
+          return alive
+        }
         for (const e of w.roster()) {
           if (alive.has(e.owner)) continue
           if (w.rules.strategy) {

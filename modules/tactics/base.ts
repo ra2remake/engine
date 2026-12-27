@@ -389,6 +389,14 @@ export function network(
   const providers = new Set(h.spyTech),
     counts = new Map<string, number>(),
     factories = new Map<Lane, ReadActor[]>()
+  const front = rules.map.match?.front
+  if (front && !front.bases.some((b) => b.owner === id)) {
+    for (const tier of front.tiers) {
+      if (tick < tier.at) break
+      for (const unit of tier.units) providers.add('grant-' + unit)
+      for (const unit of tier.exclusive[h.country] ?? []) providers.add('grant-' + unit)
+    }
+  }
   const strategy = rules.strategy!
   let types = networkTypes.get(rules)
   if (!types) {
@@ -622,6 +630,7 @@ export function productionDependency(
   type: string,
 ) {
   const d = rules.strategy!.products[type]!
+  if (rules.map.match?.front && !grid.providers.has('grant-' + type)) return 'NOT_BUILDABLE'
   if (!d.bypass.some((p) => grid.providers.has(p)) && !grid.providers.has('grant-' + type)) {
     const missing = d.requires.find((group) => !group.some((p) => grid.providers.has(p)))
     if (missing) return 'REQUIRES ' + missing.join('|')
@@ -756,7 +765,9 @@ export function initializeEconomy(w: GameWorld) {
       for (const cell of options.bridges[k]?.keys ?? []) economy.bridgeDamage[cell] = strength
   for (const player of w.state.players)
     economy.houses[player] = {
-      credits: options.credits,
+      credits: options.front?.bases.some((b) => b.owner === player)
+        ? 0
+        : options.credits + (options.front?.bonuses[options.countries[player]!]?.credits ?? 0),
       country: options.countries[player]!,
       faction: options.factions[player]!,
       eliminated: false,
@@ -914,6 +925,9 @@ export function disembark(
     e.parts.weapon = { readyAt: w.tick, fireAt: null, heat: 0 }
   }
   if (!remaining.length && tagged(w.rules, e.type, 'garrison')) {
+    // Authored control points return intact when the last occupant leaves,
+    // including a forced evacuation caused by a lethal hit.
+    if (tagged(w.rules, e.type, 'reusable-garrison')) e.parts.health.hp = w.rules.units[e.type]!.hp
     e.owner = 0
     e.parts.control.originalOwner = 0
     e.parts.order = { kind: 'idle' }

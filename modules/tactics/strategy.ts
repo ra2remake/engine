@@ -534,6 +534,7 @@ export function partners(teams: Readonly<Record<number, number>> | undefined, a:
   return a === b || (!!teams?.[a] && teams[a] === teams[b])
 }
 export interface MatchOptions {
+  front?: import('./front-rules.js').Front
   practice?: true
   teams: Record<number, number>
   crates: boolean

@@ -1,5 +1,6 @@
 import { factoryTiming, stageDelay, saleDelay, constructionDelay } from './timing.js'
 import { bridgeSections } from './bridges.js'
+import { frontRules } from './front-rules.js'
 import { check, compare, identifier, integer, record } from '../../packages/contracts/data.js'
 import type { Fields } from '../../packages/contracts/data.js'
 import { CELL, inside } from './model.js'
@@ -1018,6 +1019,9 @@ export function parseMatch(map: Board, d: Record<string, unknown>, rules: Strate
     obstacles[index] = id
   }
   map.match = {
+    ...(options.front !== undefined
+      ? { front: frontRules(options.front, map, rules, teams, point) }
+      : {}),
     ...(practice ? { practice: true } : {}),
     teams,
     obstacles,

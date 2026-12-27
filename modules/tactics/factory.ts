@@ -1,7 +1,7 @@
 import { infantryDoor } from './foundation.js'
 import { freePad } from './airfields.js'
 import type { Actor, GameWorld, Point, ReadActor } from './model.js'
-import { facing, position, terrainSpeed, stop, same } from './model.js'
+import { allied, facing, position, terrainSpeed, stop, same } from './model.js'
 import {
   surface,
   emitUnit,
@@ -20,6 +20,14 @@ import { driveable, footprint } from './foundation.js'
 import type { Size } from './foundation.js'
 
 type Door = { spawn: Point; target: Point | null; pad?: number }
+
+// A central pad is shared by the vehicle and infantry queues. Opposing
+// teams must travel the same distance to reach their respective roads.
+function mirrored(w: GameWorld, factory: ReadActor) {
+  return w.rules.map.match?.front?.bases.some(
+    (b) => b.mirrored && allied(w.rules, b.owner, factory.owner),
+  )
+}
 
 function airExit(w: GameWorld, factory: ReadActor, type: string): Door | undefined {
   const box = spec(w, factory),
@@ -50,17 +58,21 @@ function airExit(w: GameWorld, factory: ReadActor, type: string): Door | undefin
         !ground.has(pointKey(w, p)),
     )
   }
-  const spawn =
-    doorstep ??
-    [top, ...footprint(origin, box)].find(
-      (p) => terrainSpeed(surface(w), 'air', p) && !air.has(pointKey(w, p)),
-    ) ??
-    findExit(w, origin, type, box, 1)
+  const post = tagged(w.rules, factory.type, 'command-post')
+  const spawn = post
+    ? !air.has(pointKey(w, top)) && terrainSpeed(surface(w), 'air', top)
+      ? top
+      : undefined
+    : (doorstep ??
+      [top, ...footprint(origin, box)].find(
+        (p) => terrainSpeed(surface(w), 'air', p) && !air.has(pointKey(w, p)),
+      ) ??
+      findExit(w, origin, type, box, 1))
   if (!spawn) return
   // Clear the roof for subsequent deliveries even without a rally point.
   // A mobile flyer can still be redirected during its vertical takeoff.
   const rally = factory.parts.service?.rally
-  const forward = { x: origin.x + box.width, y: top.y }
+  const forward = { x: post && mirrored(w, factory) ? origin.x - 1 : origin.x + box.width, y: top.y }
   const target =
     rally && terrainSpeed(surface(w), 'air', rally)
       ? null
@@ -199,7 +211,11 @@ function release(
   if ((factory.parts.service!.gate?.end ?? 0) > w.tick) return
   const box = spec(w, factory),
     origin = position(factory),
-    door = box.exit
+    post = tagged(w.rules, factory.type, 'command-post'),
+    door =
+      box.exit && post && mirrored(w, factory)
+        ? { ...box.exit, dx: -box.exit.dx, dy: -box.exit.dy }
+        : box.exit
   const speed = w.rules.units[type]!.movement,
     unit = w.rules.strategy!.products[type]!
   if (speed === 'air') return airExit(w, factory, type)
@@ -213,7 +229,7 @@ function release(
   const traffic = phase.excluding(w, factory.id)
   const allowed = (p: Point) => !!terrainSpeed(surface(w), speed, p) && !traffic.has(pointKey(w, p))
   const ahead = (p: Point) => ({ x: p.x + door.dx, y: p.y + door.dy })
-  const ramp = unit.group === 'vehicle' && driveable(origin, box, at)
+  const ramp = (post || unit.group === 'vehicle') && driveable(origin, box, at)
   let out = at
   while (inside(out)) {
     if (ramp && (!allowed(out) || !driveable(origin, box, out))) return
@@ -221,7 +237,7 @@ function release(
   }
   const passable = (p: Point) =>
     allowed(p) && Math.abs(level(surface(w), p) - level(surface(w), origin)) <= 1
-  if (unit.group === 'infantry' && infantryDoor(box)) {
+  if (!post && unit.group === 'infantry' && infantryDoor(box)) {
     const exits = [out, ...ring(origin, box.width, box.height)].filter(passable)
     for (const target of exits) {
       const spawn =
@@ -298,6 +314,20 @@ function release(
   }
   const front = ahead(out)
   const room = passable(front) && Math.abs(level(surface(w), front) - level(surface(w), out)) <= 1
+  // Both queues use this pad. Without a rally point, idle infantry would
+  // occupy the entire apron and block even a fully paid vehicle. Leave a
+  // corridor on either side of the gate and fill the wings from the inside.
+  if (post && !room && !factory.parts.service?.rally) {
+    for (let width = 2; width <= 6; width++)
+      for (let depth = 0; depth <= width; depth++)
+        for (const side of [-width, width]) {
+          const target = {
+            x: out.x + depth * door.dx - side * door.dy,
+            y: out.y + depth * door.dy + side * door.dx,
+          }
+          if (passable(target)) return { spawn: at, target }
+        }
+  }
   if (ramp) return { spawn: at, target: room ? front : out }
   return { spawn: out, target: room ? front : clearance(w, out, origin, box, speed) }
 }

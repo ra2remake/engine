@@ -315,6 +315,7 @@ export function injure(
 ) {
   if (
     !damage ||
+    (!target.owner && w.rules.strategy && tagged(w.rules, target.type, 'reusable-garrison')) ||
     (w.rules.map.match?.invincibleTech &&
       tagged(w.rules, target.type, 'tech-site') &&
       !(fatal && target.owner && house(w, target.owner).eliminated)) ||
@@ -502,6 +503,23 @@ export function injure(
           ? []
           : service(target).passengers.filter((p) => !allied(w.rules, owner, p.owner))
         house(w, owner).killed += 1 + lost.length
+        const front = w.rules.map.match?.front
+        if (
+          front &&
+          !front.bases.some((b) => b.owner === owner) &&
+          !house(w, owner).eliminated &&
+          !house(w, data.owner).eliminated
+        ) {
+          const h = house(w, owner)
+          const percent = front.bounty + (front.bonuses[h.country]?.bounty ?? 0)
+          const cost = lost.reduce(
+            (sum, p) => sum + w.rules.units[p.type]!.cost,
+            w.rules.units[target.type]!.cost,
+          )
+          const award = Math.floor((cost * percent) / 100)
+          h.credits += award
+          h.passiveIncome += award
+        }
         if (killer?.owner === owner && w.rules.strategy.products[killer.type]!.trainable) {
           const gain = (id: string) =>
             earnExperience(w.rules, killer.type, service(killer), w.rules.units[id]!.cost)
