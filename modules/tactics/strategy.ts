@@ -180,6 +180,8 @@ export interface Product {
   dropCount: number
   anchor: boolean
   wallRange: number
+  /** Overlay damage stages, including the intact stage. */
+  wallLevels?: number
   adjacent: number
   marine: boolean
   capturable: boolean
@@ -309,6 +311,9 @@ export interface Armament {
   omniFire?: boolean
   decloakToFire?: boolean
   arcing?: boolean
+  subjectToCliffs?: boolean
+  subjectToElevation?: boolean
+  subjectToWalls?: boolean
   /** Downward acceleration of a visible, vertically released bomb. */
   vertical?: number
   flakScatter?: boolean

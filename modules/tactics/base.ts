@@ -89,6 +89,20 @@ export function facilities(w: GameWorld) {
   return sites
 }
 
+// Foundations are stationary until a spawn, transformation or removal.
+// Cache by roster, never by tick. Read owner and wall damage at use time.
+const byCell = new WeakMap<readonly Actor[], Map<number, Actor>>()
+export function structureAt(w: GameWorld, key: number) {
+  const sites = facilities(w).foundations
+  let cells = byCell.get(sites)
+  if (!cells) {
+    cells = new Map()
+    for (const site of sites) cells.set(pointKey(w, position(site)), site)
+    byCell.set(sites, cells)
+  }
+  return cells.get(key)
+}
+
 export const level = (rules: ReadRules, p: Point) =>
   parseInt(
     (p.under

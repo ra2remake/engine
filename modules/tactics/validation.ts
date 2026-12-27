@@ -1343,7 +1343,12 @@ export const validate: System<Tactics> = {
       if (shot.blast) {
         const meta = rules.strategy?.weapons[shot.weapon]
         check(
-          meta?.vertical || meta?.guidance || meta?.flakScatter || meta?.missile || shot.deathExplosion,
+          meta?.vertical ||
+            meta?.guidance ||
+            meta?.flakScatter ||
+            meta?.missile ||
+            meta?.arcing ||
+            shot.deathExplosion,
           'INVALID_BLAST',
         )
         integer(shot.blast.x, 'blast.x', -8192, rules.map.width * 256 + 8192)

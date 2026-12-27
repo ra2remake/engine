@@ -1,3 +1,4 @@
+import { cover, groundRange, type GroundShot } from './fire-line.js'
 import { airbornePosition, movingDistance } from './trajectory.js'
 import { movingCenter } from './travel.js'
 import { collectSupplies } from './environment.js'
@@ -21,7 +22,7 @@ import { prone, crawlSpeed } from './infantry.js'
 import { infantryOffset, standingPoint, walkStep } from './walking.js'
 import { routeKey, routePoint } from './layers.js'
 import { pursuesSpy } from './disguise.js'
-import { onRamp } from './factory.js'
+import { onRamp, onVehicleRamp } from './factory.js'
 import { trained } from './veterancy.js'
 import { allied } from './model.js'
 import { Occupation, flightSurface, jump } from './occupation.js'
@@ -349,7 +350,44 @@ const roofOffsets = [
   [-64, -64],
   [64, 64],
 ] as const
-function goal(w: GameWorld, e: Actor) {
+// A direct attack can be in geometric range at the foot of an impassable
+// cliff. Search for a reachable firing position, not for the victim's cell.
+// Stay on the detour when following the ramp temporarily increases distance.
+function approachShot(w: GameWorld, e: Actor, at: Point, choice: GroundShot) {
+  const from = position(e)
+  const { range, meta } = choice
+  if (choice.air || (!meta.subjectToCliffs && !meta.subjectToWalls)) return
+  const near = distanceSquared(from, at) <= range ** 2
+  if (!near && !service(e).goal.endsWith(':fire')) return
+  if (near && cover(w, from, at, choice) !== 'blocked') return
+  const rules = surface(w)
+  const flat = range - groundRange(rules, from, at, 0, meta)
+  const connected = reachable(rules, rules.units[e.type]!.movement)
+  return {
+    at,
+    range: flat + (meta.subjectToElevation && rules.map.levels ? 2 * CELL : 0),
+    accepts: (p: Point) => {
+      const d = distanceSquared(p, at)
+      return (
+        d >= meta.minimum ** 2 &&
+        d <= groundRange(rules, p, at, flat, meta) ** 2 &&
+        connected(from, p) &&
+        cover(w, p, at, choice) !== 'blocked'
+      )
+    },
+  }
+}
+type Destination = {
+  at: Point
+  range: number
+  accepts?: (cell: Point) => boolean
+  back?: boolean
+  shift?: boolean
+  drop?: number
+  roof?: Actor
+  drain?: boolean
+}
+function goal(w: GameWorld, e: Actor): Destination | undefined {
   const o = e.parts.order
   if (o.kind === 'bombard') {
     const choice = bombardWeapon(w, e, o.destination)
@@ -357,6 +395,8 @@ function goal(w: GameWorld, e: Actor) {
       stop(e)
       return
     }
+    const approach = approachShot(w, e, o.destination, choice)
+    if (approach) return approach
     return {
       at: o.destination,
       range: choice.meta.vertical ? 0 : choice.range,
@@ -390,6 +430,15 @@ function goal(w: GameWorld, e: Actor) {
     return { at, range: Math.max(CELL, choice.meta.minimum) }
   const walk = service(e).walk
   const distance = targetDistanceSquared(w, from, target, at)
+  const approach = approachShot(w, e, at, choice)
+  if (approach) {
+    const s = service(e)
+    if (s.automatic && !s.guard && s.mission?.kind !== 'advance') {
+      stop(e)
+      return
+    }
+    return approach
+  }
   let range = choice.range
   const halt = service(e).halt
   if (halt && spec(w, e).driveSteps && w.rules.strategy?.timing) {
@@ -530,7 +579,14 @@ function passMiner(w: GameWorld, e: Actor, to: Point, cells: Occupation, occupie
   return false
 }
 
-function route(w: GameWorld, e: Actor, to: Point, range: number, occupation: Occupation) {
+function route(
+  w: GameWorld,
+  e: Actor,
+  to: Point,
+  range: number,
+  occupation: Occupation,
+  accepts?: (p: Point) => boolean,
+) {
   const s = service(e),
     p = position(e),
     movement = w.rules.units[e.type]!.movement
@@ -551,7 +607,7 @@ function route(w: GameWorld, e: Actor, to: Point, range: number, occupation: Occ
   )
     return to
   const { width, height } = w.rules.map
-  const key = routeKey(width, height, to) + ':' + range
+  const key = routeKey(width, height, to) + ':' + range + (accepts ? ':fire' : '')
   if (s.goal !== key) {
     s.route = e.parts.motor.next ? [routeKey(width, height, e.parts.motor.next)] : []
     s.retryAt = 0
@@ -577,6 +633,9 @@ function route(w: GameWorld, e: Actor, to: Point, range: number, occupation: Occ
       free(next) &&
       (!(x - p.x && y - p.y) ||
         (movement === 'air' && !!w.rules.strategy?.timing) ||
+        // Factory discharge can round a blocked shoulder. Only the final
+        // validated step off its own ramp gets this corner exception.
+        (s.mission?.kind === 'exit' && same(target, s.mission.target) && onVehicleRamp(w, e)) ||
         (free(corner({ x, y: p.y }), true) && free(corner({ x: p.x, y }), true)))
     )
       return target
@@ -585,6 +644,13 @@ function route(w: GameWorld, e: Actor, to: Point, range: number, occupation: Occ
       s.retryAt = w.tick + 16
       return null
     }
+  }
+  // Revalidate the door next production pass. A normal route could
+  // leave through the middle of the building instead of the apron.
+  if (onVehicleRamp(w, e)) {
+    s.blocked = 4
+    s.retryAt = w.tick + 1
+    return null
   }
   // A formation may be ordered to a single cell. Settle near an occupied
   // destination, while reserving exact docking positions for harvesters.
@@ -618,7 +684,7 @@ function route(w: GameWorld, e: Actor, to: Point, range: number, occupation: Occ
       spec(w, e).driveSteps === 163 &&
       (reach ? e.parts.order.kind === 'attack' && (!reverse || !!s.guard) : !reverse) &&
       Math.min(dx, dy) * 2 <= Math.max(dx, dy)
-    return findPath(surface(w), p, target, movement, occupied, reach, axisFirst)
+    return findPath(surface(w), p, target, movement, occupied, reach, axisFirst, accepts)
   }
   let path = !radius && !connected(p, to) ? null : search(to, radius)
   // Every one-cell approach to a neighbour is at most sqrt(5) cells
@@ -904,7 +970,7 @@ export const navigation: System<Tactics> = {
       }
       if (s.halt && !same(p, s.halt.from)) delete s.halt
       const stepping = e.parts.order.kind === 'move' && motor.next !== null
-      if (!end || (!stepping && distanceSquared(p, end.at) <= end.range ** 2)) {
+      if (!end || (!stepping && !end.accepts && distanceSquared(p, end.at) <= end.range ** 2)) {
         if (
           motor.next &&
           motor.credit &&
@@ -946,7 +1012,7 @@ export const navigation: System<Tactics> = {
         jump(w, occupation, e, end.at, end.range, occupation.obstacles(e))
         continue
       }
-      const next = route(w, e, end.at, end.range, occupation)
+      const next = route(w, e, end.at, end.range, occupation, end.accepts)
       if (e.parts.order.kind !== 'move' || !unit.tags.includes('opportunity'))
         e.parts.weapon.fireAt = null
       if (next && !occupation.claim(e, routeKey(w.rules.map.width, w.rules.map.height, next))) {
@@ -1053,7 +1119,9 @@ export const navigation: System<Tactics> = {
           lower = 0,
           upper = 1000
         if (def.acceleration) {
-          const distance = Math.sqrt(distanceSquared(p, end.at)) - end.range
+          const distance = end.accepts
+            ? s.route.length * CELL
+            : Math.sqrt(distanceSquared(p, end.at)) - end.range
           const carry = Math.round(((s.driveCarry ?? 0) * CELL) / def.driveSteps)
           // Moving onto a specific tile uses the remaining geometric
           // length. A one-tile diagonal starts inside the braking zone.

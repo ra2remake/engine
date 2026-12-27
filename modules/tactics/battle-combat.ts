@@ -1,3 +1,4 @@
+import { cover, traceShell } from './fire-line.js'
 import { direction, turn as turnPlane } from './angles.js'
 import { depositsChanged } from './deposits.js'
 import { infantryPost } from './garrison.js'
@@ -31,8 +32,6 @@ import {
   sonicCells,
   flightTicks,
   missileBlast,
-  shellTrajectory,
-  shellFlight,
   turretMuzzle,
   type BlastPoint,
 } from './trajectory.js'
@@ -40,7 +39,7 @@ import { entryDuration, standingPoint, infantryOffset } from './walking.js'
 import { rocketPath, safeCourse } from './rocket.js'
 import { scatter } from './fragments.js'
 import { rank, experienceLevel, skilled, trained } from './veterancy.js'
-import { damageObstacle } from './walls.js'
+import { damageObstacle, strikeWall } from './walls.js'
 import { Vicinity } from './spatial.js'
 import { allied } from './model.js'
 import { damageDeck, damageDeckAround, demolishBridge } from './bridges.js'
@@ -279,10 +278,12 @@ function fire(
     if (turn && def.tags.includes('turret'))
       aimVehicle(s, aim.x - origin.x, aim.y - origin.y, turn, true, false, w.tick)
   }
+  const screen = dist <= choice.range ** 2 ? cover(w, p, aim, choice) : undefined
   // An approaching army keeps its attack orders between steps. Do not
   // survey the house network or look for spotters until a shot can reach.
   if (
     s.walk?.shift ||
+    screen === 'blocked' ||
     (!interceptor && pass?.release === undefined && dist > choice.range ** 2) ||
     dist < choice.meta.minimum ** 2 ||
     (target && !attackAllowed(w, e, target)) ||
@@ -756,27 +757,19 @@ function fire(
           w.random.below('weapon:flak', 8192),
         )
       : undefined
-  const blast = bomb?.blast ?? flak ?? (pursuit ? undefined : guided?.blast)
-  let shell: ReturnType<typeof shellTrajectory> | undefined
-  if (meta.arcing && timing && weapon.speed && !flight && !meta.flight) {
-    const anchor = moving ?? position(e)
-    const dx = aim.x - anchor.x,
-      dy = aim.y - anchor.y
-    const elevation = (targetHeight ?? 0) - (s.hover?.height ?? 0)
-    if (d.turretAnimX !== undefined && d.muzzle) {
-      const muzzle = turretMuzzle(dx * 256, dy * 256, d)
-      shell = shellFlight(
-        dx * 256 - muzzle.x,
-        dy * 256 - muzzle.y,
-        d.muzzle.height - elevation,
-        timing.gravity,
-      )
-    } else {
-      const x = dx - (d.width - 1) / 2,
-        y = dy - (d.height - 1) / 2
-      shell = shellTrajectory(CELL * Math.sqrt(x * x + y * y), d.muzzle, timing.gravity, elevation)
-    }
-  }
+  const shell =
+    meta.arcing && timing && weapon.speed && !flight && !meta.flight
+      ? traceShell(w, e, d, moving ?? position(e), aim, {
+          gravity: timing.gravity,
+          walls: !!meta.subjectToWalls && !air,
+          cliffs: !!meta.subjectToCliffs && !air,
+          target: target?.id,
+          height: targetHeight ?? 0,
+          second: otherBarrel,
+        })
+      : undefined
+  const blast = bomb?.blast ?? flak ?? shell?.blast ?? (pursuit ? undefined : guided?.blast)
+  const impactCell = shell ? shell.impact : screen
   // Cosmetic lifetimes and sibling removal never consume a flight step.
   let due: number
   if (pursuit && !pursuit.level) due = w.tick + guided!.ticks
@@ -843,8 +836,8 @@ function fire(
       owner: e.owner,
       weapon: id,
       ...p,
-      aimX: aim.x,
-      aimY: aim.y,
+      aimX: (impactCell ?? aim).x,
+      aimY: (impactCell ?? aim).y,
       ...(pursuit ? { tracking: true } : {}),
       ...(lenses ? { prismCount: lenses } : {}),
       ...(timing && meta.burst > 1 ? { secondBarrel: otherBarrel } : {}),
@@ -902,19 +895,21 @@ function fire(
     ...(rider && mount ? { seat: mount.load.seat } : {}),
     owner: e.owner,
     weapon: id,
-    ...(meta.centered ? p : aim),
+    ...(meta.centered ? p : (impactCell ?? aim)),
     due: meta.ambient ? w.tick : due,
     ...(blast ? { blast } : {}),
     ...(pursuit ? { pursuit } : {}),
     ...(meta.ambient ? { wave: { from: { ...p }, age: 0 } } : {}),
     air,
-    ...(target ? { intended: target.id } : {}),
+    ...(target && !impactCell ? { intended: target.id } : {}),
     ...(tank && load.damage !== 100 ? { bunkerDamage: load.damage } : {}),
     ...(lenses ? { prismCount: lenses } : {}),
     multiplier: Math.floor(
       ((strength + power * cfg.prismSupport) * (tank ? 100 : load.damage) * s.attackBoost) / 10000,
     ),
-    ...(target && !meta.centered && (meta.homing || !weapon.speed) ? { target: target.id } : {}),
+    ...(target && !impactCell && !meta.centered && (meta.homing || !weapon.speed)
+      ? { target: target.id }
+      : {}),
   }
   // The projectile owns the payload. A destroyed rocket detonates
   // where it was intercepted, even after a save/load or launcher loss.
@@ -1123,6 +1118,7 @@ function impact(
           !building(spec(w, v)) &&
           distanceSquared(position(v), aim) === 0,
       )
+  let struckWall = false
   if (onDeck)
     damageDeckAround(w, aim, Math.floor((weapon.damage * (shot.multiplier ?? 100)) / 100), shot.source)
   if (
@@ -1131,7 +1127,22 @@ function impact(
   ) {
     const amount = Math.floor((weapon.damage * (shot.multiplier ?? 100)) / 100)
     if (meta.breach && !onDeck && !lower) damageDeck(w, aim, amount, shot.source)
-    damageObstacle(w, aim, amount, shot.source)
+    if (meta.breach && !lower)
+      struckWall = strikeWall(w, aim, amount, shot.source, (site, n) => {
+        injure(
+          w,
+          site,
+          n,
+          shot.source,
+          false,
+          area,
+          shot.weapon,
+          !!shot.special || !!shot.deathExplosion,
+          false,
+          shot.owner,
+        )
+      })
+    if (!struckWall) damageObstacle(w, aim, amount, shot.source)
   }
   if (!weapon.radius && shot.intended && !direct) return
   // Fixed membership and ascending IDs, as in World.entities(). A prior
@@ -1199,7 +1210,12 @@ function impact(
     }
     if (distance > weapon.radius) continue
     const def = w.rules.units[victim.type]!
-    if (def.tags.includes('wall') && !w.rules.strategy!.weapons[shot.weapon]!.breach) continue
+    if (
+      def.tags.includes('wall') &&
+      (!meta.breach ||
+        (struckWall && Math.max(Math.abs(nearest.x - aim.x), Math.abs(nearest.y - aim.y)) <= 1))
+    )
+      continue
     if (
       meta.shrapnel &&
       !contact &&

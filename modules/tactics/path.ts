@@ -619,6 +619,7 @@ export function findPath(
   occupied: Obstacles = new Set(),
   range = 0,
   axisFirst = false,
+  accepts?: (cell: Point) => boolean,
 ): Point[] | null {
   if (!inside(rules.map, from) || !inside(rules.map, to)) return null
   let work = buffers.get(rules)
@@ -636,7 +637,7 @@ export function findPath(
   }
   work.active = true
   try {
-    return route(rules, from, to, movement, occupied, range, axisFirst, scratch, work)
+    return route(rules, from, to, movement, occupied, range, axisFirst, scratch, work, accepts)
   } finally {
     work.active = false
   }
@@ -652,6 +653,7 @@ function route(
   axisFirst: boolean,
   scratch: Grid,
   work: Buffers,
+  accepts?: (cell: Point) => boolean,
 ): Point[] | null {
   const map = rules.map,
     { width } = map
@@ -723,7 +725,13 @@ function route(
   let approach: ApproachBound | undefined
   const blockedGoal = !open(target)
   if (blockedGoal && !range) return null
-  if (!dual && range && (radius <= 2 || (blockedGoal && radius <= 16))) {
+  // The closest cell by distance can be under a cliff. A reverse search
+  // and its forward counterpart must use exactly the same firing cells.
+  if (!dual && range && accepts) {
+    const cells = destinations(map, to, range, start, open, false).filter(accepts)
+    if (!cells.length) return null
+    approach = new ApproachBound(cells, map.diagonal)
+  } else if (!dual && range && (radius <= 2 || (blockedGoal && radius <= 16))) {
     const cells = destinations(map, to, range, start, open, radius > 2)
     if (!cells.length) return null
     if (radius <= 2) approach = new ApproachBound(cells, map.diagonal)
@@ -775,6 +783,7 @@ function route(
   let shared: Approach | undefined
   let remaining: Float64Array | undefined
   if (
+    !accepts &&
     occupied.group &&
     scratch.approaches &&
     radius <= 4 &&
@@ -839,8 +848,9 @@ function route(
       const x = (key % stride) - 1,
         y = Math.floor((key % plane) / stride) - 1
       if (
-        key === target ||
-        (range && ((x - to.x) ** 2 + (y - to.y) ** 2) * CELL * CELL <= range * range)
+        (key === target ||
+          (range && ((x - to.x) ** 2 + (y - to.y) ** 2) * CELL * CELL <= range * range)) &&
+        (!accepts || accepts(routePoint(width, map.height, scratch.cell(key))))
       ) {
         if (bound && current > bound.limit) break
         const path: Point[] = []

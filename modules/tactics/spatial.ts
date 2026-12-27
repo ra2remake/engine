@@ -1,5 +1,6 @@
 import type { Actor, ReadActor, ReadRules, Point } from './model.js'
 import { position, sightOf } from './model.js'
+import { center, level } from './base.js'
 
 interface WindowResult<A> {
   left: number
@@ -76,7 +77,14 @@ export class Vicinity<A extends ReadActor = Actor> {
       }
       if (d.air || e.parts.service?.lift || e.parts.service?.droppingUntil) this.airUnits.push(e)
       if (e.owner) {
-        this.#sight = Math.max(this.#sight, d.sight, e.parts.service?.bunker ? sightOf(rules, e) : 0)
+        // Downhill sight can extend past the flat circle toward lower x/y.
+        // The exact terrain check still belongs to the viewer.
+        const reach = Math.max(d.sight, e.parts.service?.bunker ? sightOf(rules, e) : 0)
+        const extra =
+          actors.length >= 64 && !d.air && rules.map.levels && rules.strategy?.timing
+            ? Math.floor(level(rules, center(rules, e)) / 2)
+            : 0
+        this.#sight = Math.max(this.#sight, reach + extra)
         if (d.launcher) this.launchers.push(e)
         if (d.satellite) this.satellites.push(e)
         if (d.screen) this.screens.push(e)

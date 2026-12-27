@@ -52,7 +52,7 @@ export function movingDistance(from: Point, to: Point, byCell: boolean) {
  * foundation centre, then rotate the FLH about the sprite's pivot.
  * Native pixels are 60x30 per isometric tile, with 256 leptons per side.
  */
-type Mount = Pick<Product, 'width' | 'height' | 'turretAnimX' | 'turretAnimY' | 'muzzle'>
+export type Mount = Pick<Product, 'width' | 'height' | 'turretAnimX' | 'turretAnimY' | 'muzzle'>
 function pivot(dx: number, dy: number, product: Mount) {
   const x = product.turretAnimX ?? 0,
     y = product.turretAnimY ?? 0
@@ -87,7 +87,37 @@ export function turretMuzzle(dx: number, dy: number, product: Mount) {
   }
 }
 
-/** Low-angle shell on a flat firing lane. All inputs are in leptons,
+// The low-arc solver indexes a square-root table using the first 13
+// fraction bits. The resolution also matters for the sign of the pitch.
+const input = new Float32Array(1)
+const bits = new Uint32Array(input.buffer)
+function shellRoot(x: number) {
+  input[0] = x
+  bits[0] = bits[0]! & 0xfffffc00
+  return Math.fround(Math.sqrt(input[0]!))
+}
+
+function shellPitch(distance: number, height: number, gravity: number, speed: number) {
+  const square = speed * speed
+  function inclination(d: number) {
+    const disc = square * square - gravity * (gravity * d * d - 2 * height * square)
+    if (height < 0 || disc < 0) return Math.PI / 4
+    const horizontal2 =
+      (square + gravity * height + shellRoot(disc)) / (2 * (1 + (height * height) / (d * d)))
+    const ratio = Math.min(2048, Math.floor((shellRoot(horizontal2) * 2048) / speed))
+    return Math.PI / 2 - Math.asin(ratio / 2048)
+  }
+  const pitch = inclination(distance)
+  // 0x48a939: look one lepton farther at the SAME speed. Two equal
+  // quantized angles yield an upward shot, even at a lower target.
+  return height > 0 && inclination(distance + 1) < pitch ? -pitch : pitch
+}
+
+// Remaining displacement to the original aim, in leptons. A contact
+// shortens the flight without recalculating the velocity for a new aim.
+export type ShellContact = (x: number, y: number, z: number) => boolean
+
+/** Low-angle shell on a firing lane. All inputs are in leptons,
  * except for range (simulation subunits). The engine recomputes the
  * launch speed for non-turning arcing rounds, including the Grand Cannon.
  * Speed in the INI is not their velocity along the ground.
@@ -106,17 +136,16 @@ export function shellTrajectory(
   )
 }
 
-export function shellFlight(x: number, y: number, height: number, gravity: number) {
+export function shellFlight(
+  x: number,
+  y: number,
+  height: number,
+  gravity: number,
+  contact?: ShellContact,
+) {
   const distance = Math.max(1, Math.floor(Math.sqrt(x * x + y * y)))
   const speed = Math.max(1, ballisticSpeed(distance, gravity))
-  const square = speed * speed
-  const disc = square * square - gravity * (gravity * distance * distance - 2 * height * square)
-  const horizontal2 =
-    (square + gravity * height + root(disc)) / (2 * (1 + (height * height) / (distance * distance)))
-  // Solve for horizontal velocity first, using the engine's inverse
-  // cosine resolution. An integer stride can change at a rounding edge.
-  const ratio = Math.min(2048, Math.floor((root(horizontal2) * 2048) / speed))
-  const pitch = height < 0 || disc < 0 ? Math.PI / 4 : Math.PI / 2 - Math.asin(ratio / 2048)
+  const pitch = shellPitch(distance, height, gravity, speed)
   const yaw = -angle(y, x)
   const horizontal = speed * cosine(pitch)
   const vx = Math.floor(horizontal * cosine(yaw)),
@@ -127,14 +156,23 @@ export function shellFlight(x: number, y: number, height: number, gravity: numbe
   // lower edges and excludes the upper ones. A shell missing it can
   // pass below ground on the last move, then detonates at the next check.
   let ticks = 0
-  const limit = Math.ceil(distance / Math.max(1, Math.floor(horizontal))) + 1
+  const travel = Math.ceil(distance / Math.max(1, Math.floor(horizontal))) + 1
+  // When the map supplies the ground plane a high shot can pass the
+  // target entirely. Allow time for the descent beyond the target.
+  const limit = contact
+    ? travel +
+      Math.ceil(
+        (Math.abs(vertical) + root(vertical ** 2 + 2 * gravity * (Math.max(0, height) + 416))) / gravity,
+      ) +
+      1
+    : travel
   for (; ticks < limit; ticks++) {
-    if (z < 0 && vertical <= 0) break
+    if (!contact && z < 0 && vertical <= 0) break
     vertical -= gravity
     z = Math.trunc(z + vertical)
     x -= vx
     y -= vy
-    if (x <= 128 && x > -128 && y <= 128 && y > -128) break
+    if (contact ? contact(x, y, z) : x <= 128 && x > -128 && y <= 128 && y > -128) break
   }
   // Height of the parabola relative to the straight line joining the
   // muzzle and the target. Pass it to the renderer in whole leptons.

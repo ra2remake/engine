@@ -1,8 +1,62 @@
 import type { GameWorld, Tactics, Point, ReadActor, ReadRules } from './model.js'
 import { allied, sightOf } from './model.js'
-import { center } from './base.js'
+import { center, level } from './base.js'
 
 import type { System } from '../../packages/simulation/world.js'
+
+// Ordinary ground sight is projected down a cliff in isometric cells.
+// Scans, aircraft and bridge layers keep their existing sight circles.
+// A spotter above the cliff can disclose a target to another weapon.
+function eyeLevel(rules: ReadRules, e: ReadActor, from: Point) {
+  if (
+    !rules.map.levels ||
+    !rules.strategy?.timing ||
+    from.under ||
+    rules.units[e.type]!.movement === 'air' ||
+    e.parts.service?.lift ||
+    e.parts.service?.droppingUntil ||
+    rules.map.tiles[from.y]?.[from.x] === 'j'
+  )
+    return -1
+  return level(rules, from)
+}
+
+function withinSight(
+  rules: ReadRules,
+  eye: number,
+  radius: number,
+  x: number,
+  y: number,
+  tx: number,
+  ty: number,
+) {
+  const dx = tx - x,
+    dy = ty - y
+  if (!radius) return !dx && !dy
+  if (eye >= 0 && rules.map.tiles[ty]?.[tx] !== 'j') {
+    const drop = eye - level(rules, { x: tx, y: ty })
+    if (drop <= -4) return false
+    if (drop >= 4) {
+      const shift = Math.floor(drop / 2)
+      const u = Math.abs(dx + shift),
+        v = Math.abs(dy + shift)
+      return Math.max(u, v) + Math.floor(Math.min(u, v) / 2) <= Math.min(radius, 10)
+    }
+  }
+  return dx * dx + dy * dy <= radius * radius
+}
+
+export function personalSight(rules: ReadRules, e: ReadActor, from: Point, to: Point) {
+  return withinSight(
+    rules,
+    to.under ? -1 : eyeLevel(rules, e, from),
+    sightOf(rules, e),
+    from.x,
+    from.y,
+    to.x,
+    to.y,
+  )
+}
 
 // Simulation memory is modified only by explore(). A detached snapshot
 // lacks this token and is always compared by value.
@@ -89,6 +143,9 @@ export class SightMask {
   readonly #cells: Uint32Array
   #circles: number[] = []
   #scratch: number[] = []
+  // Cache contiguous spans, never a house's visibility. The surface of
+  // a cliff is static, while a unit's owner, passengers and sight can change.
+  readonly #spans = new Map<number, number[]>()
   #ordered = false
   #coverage: Uint32Array | undefined
   readonly keys: number[] = []
@@ -125,7 +182,7 @@ export class SightMask {
           const x = at.x + i,
             y = at.y + j
           if (x >= 0 && x < this.rules.map.width && y >= 0 && y < this.rules.map.height)
-            circles.push(x, y, 0)
+            circles.push(x, y, 0, -1)
         }
     }
     const count = sources?.length ?? entities.length
@@ -140,9 +197,9 @@ export class SightMask {
         continue
       }
       const p = center(this.rules, e)
-      circles.push(p.x, p.y, sightOf(this.rules, e))
+      circles.push(p.x, p.y, sightOf(this.rules, e), eyeLevel(this.rules, e, p))
     }
-    for (const { target, range } of scans) circles.push(target.x, target.y, range)
+    for (const { target, range } of scans) circles.push(target.x, target.y, range, -1)
     if ((!collectKeys || this.#ordered) && circles.length === this.#circles.length) {
       let i = 0
       while (i < circles.length && circles[i] === this.#circles[i]) i++
@@ -155,7 +212,7 @@ export class SightMask {
     // A few movers in a large, mostly stationary formation shouldn't
     // reproject everyone's circles. Keep per-cell reference counts only
     // for this case. Ordered surveys always use the canonical pass.
-    const track = !collectKeys && circles.length >= 384 * 3 && this.#cells.byteLength <= 65536
+    const track = !collectKeys && circles.length >= 384 * 4 && this.#cells.byteLength <= 65536
     if (track && this.#compact(circles)) {
       let before = this.#scratch
       if (!this.#coverage) {
@@ -167,7 +224,8 @@ export class SightMask {
     } else {
       this.#coverage = undefined
       this.#cells.fill(0)
-      for (let i = 0; i < circles.length; i += 3) this.#add(circles[i]!, circles[i + 1]!, circles[i + 2]!)
+      for (let i = 0; i < circles.length; i += 4)
+        this.#add(circles[i]!, circles[i + 1]!, circles[i + 2]!, circles[i + 3]!)
     }
     // The public list is sorted, while the field projection depends on
     // the original encounter order. Never edit an earlier frame's list.
@@ -227,7 +285,7 @@ export class SightMask {
     return this.#filtered
   }
   #compact(circles: readonly number[]) {
-    for (let i = 2; i < circles.length; i += 3) if (circles[i]! > 20) return false
+    for (let i = 2; i < circles.length; i += 4) if (circles[i]! > 20) return false
     return true
   }
   #adjust(before: readonly number[], after: readonly number[], coverage: Uint32Array) {
@@ -237,36 +295,67 @@ export class SightMask {
       a = before.length,
       b = after.length
     const same = (i: number, j: number) =>
-      before[i] === after[j] && before[i + 1] === after[j + 1] && before[i + 2] === after[j + 2]
-    while (a > lo && b > lo && same(a - 3, b - 3)) {
-      a -= 3
-      b -= 3
+      before[i] === after[j] &&
+      before[i + 1] === after[j + 1] &&
+      before[i + 2] === after[j + 2] &&
+      before[i + 3] === after[j + 3]
+    while (a > lo && b > lo && same(a - 4, b - 4)) {
+      a -= 4
+      b -= 4
     }
-    while (lo < a && lo < b && same(lo, lo)) lo += 3
-    for (let i = lo; i < a || i < b; i += 3) {
+    while (lo < a && lo < b && same(lo, lo)) lo += 4
+    for (let i = lo; i < a || i < b; i += 4) {
       if (i < a && i < b && same(i, i)) continue
-      if (i < a) this.#change(before[i]!, before[i + 1]!, before[i + 2]!, coverage, -1)
-      if (i < b) this.#change(after[i]!, after[i + 1]!, after[i + 2]!, coverage, 1)
+      if (i < a) this.#change(before[i]!, before[i + 1]!, before[i + 2]!, before[i + 3]!, coverage, -1)
+      if (i < b) this.#change(after[i]!, after[i + 1]!, after[i + 2]!, after[i + 3]!, coverage, 1)
     }
   }
-  #change(x: number, y: number, r: number, coverage: Uint32Array, delta: 1 | -1) {
+  #ranges(x: number, y: number, r: number, z: number) {
     const { width, height } = this.rules.map
-    for (let row = Math.max(0, y - r); row <= Math.min(height - 1, y + r); row++) {
-      const reach = Math.floor(Math.sqrt(r * r - (row - y) ** 2))
-      const end = row * width + Math.min(width - 1, x + reach)
-      for (let k = row * width + Math.max(0, x - reach); k <= end; k++) {
+    const key = ((z < 0 ? -r - 1 : r) * height + y) * width + x
+    const known = this.#spans.get(key)
+    if (known) return known
+    const spans: number[] = []
+    const extra = z < 4 || !r ? 0 : Math.floor(z / 2)
+    for (let ty = Math.max(0, y - r - extra); ty <= Math.min(height - 1, y + r); ty++) {
+      const base = ty * width
+      if (z < 0) {
+        const reach = Math.floor(Math.sqrt(r * r - (ty - y) ** 2))
+        spans.push(base + Math.max(0, x - reach), base + Math.min(width - 1, x + reach))
+        continue
+      }
+      const end = Math.min(width - 1, x + r)
+      let left = -1
+      for (let tx = Math.max(0, x - r - extra); tx <= end; tx++) {
+        if (withinSight(this.rules, z, r, x, y, tx, ty)) {
+          if (left < 0) left = tx
+        } else if (left >= 0) {
+          spans.push(base + left, base + tx - 1)
+          left = -1
+        }
+      }
+      if (left >= 0) spans.push(base + left, base + end)
+    }
+    if (spans.length <= 256 && Object.isFrozen(this.rules)) {
+      if (this.#spans.size >= 4096) this.#spans.clear()
+      this.#spans.set(key, spans)
+    }
+    return spans
+  }
+  #change(x: number, y: number, r: number, z: number, coverage: Uint32Array, delta: 1 | -1) {
+    const spans = this.#ranges(x, y, r, z)
+    for (let i = 0; i < spans.length; i += 2)
+      for (let k = spans[i]!; k <= spans[i + 1]!; k++) {
         const count = (coverage[k] = coverage[k]! + delta)
         if (count === 0) this.#cells[k >>> 5] = this.#cells[k >>> 5]! & ~(1 << (k & 31))
         else if (count === 1 && delta > 0) this.#cells[k >>> 5] = this.#cells[k >>> 5]! | (1 << (k & 31))
       }
-    }
   }
-  #add(x0: number, y0: number, radius: number) {
-    const { width, height } = this.rules.map
-    for (let y = Math.max(0, y0 - radius); y <= Math.min(height - 1, y0 + radius); y++) {
-      const half = Math.floor(Math.sqrt(radius * radius - (y - y0) ** 2))
-      const left = y * width + Math.max(0, x0 - half)
-      const right = y * width + Math.min(width - 1, x0 + half)
+  #add(x0: number, y0: number, radius: number, z: number) {
+    const spans = this.#ranges(x0, y0, radius, z)
+    for (let i = 0; i < spans.length; i += 2) {
+      const left = spans[i]!,
+        right = spans[i + 1]!
       // Fill one span at a time. A large formation overlaps thousands
       // of adjacent cells. Only the first observer of a bit contributes
       // to the encounter order used by the non-persistent ore survey.

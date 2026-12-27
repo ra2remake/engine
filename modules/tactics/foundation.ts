@@ -94,6 +94,46 @@ export function driveable(at: Point, d: Size & Pick<Product, 'solidRows'>, cell:
     cell.x >= at.x + d.solidRows && cell.x < at.x + d.width && cell.y >= at.y && cell.y < at.y + d.height
   )
 }
+
+// A vehicle reaches the outer lip of the factory before turning. The two
+// shoulders each lead to a forward lane and, on a three-wide apron, a side
+// exit. Never infer a door at the back of an otherwise solid foundation.
+export function rampTurns(
+  origin: Point,
+  box: Size & Pick<Product, 'solidRows' | 'exit'>,
+  out: Point,
+  door = box.exit,
+) {
+  const turns: { via: Point; target: Point; lateral: boolean; corners?: [Point, Point] }[] = []
+  if (!door) return turns
+  const { dx, dy } = door
+  const inside = (p: Point) =>
+    p.x >= origin.x && p.x < origin.x + box.width && p.y >= origin.y && p.y < origin.y + box.height
+  for (const sign of [-1, 1]) {
+    const x = dy * sign,
+      y = dx * sign
+    const via = { x: out.x - dx + x, y: out.y - dy + y }
+    if (!driveable(origin, box, via)) continue
+    const front = { x: out.x + x, y: out.y + y }
+    if (!inside(front)) turns.push({ via, target: front, lateral: false })
+    if (dx && dy) continue
+    const side = { x: via.x + x, y: via.y + y }
+    if (inside(side)) continue
+    // A tank can clip the corner of a parked vehicle or building as
+    // it leaves, but the terrain on both sides must support the tank.
+    const back = { x: via.x - dx, y: via.y - dy }
+    if (driveable(origin, box, back))
+      turns.push({
+        via,
+        target: { x: side.x - dx, y: side.y - dy },
+        lateral: true,
+        corners: [side, back],
+      })
+    turns.push({ via, target: side, lateral: true })
+    turns.push({ via, target: { x: side.x + dx, y: side.y + dy }, lateral: true, corners: [side, front] })
+  }
+  return turns
+}
 export const building = (p: Pick<Product, 'group'>) =>
   p.group === 'structure' || p.group === 'defense' || p.group === 'civilian'
 export function* ring(p: Point, width = 1, height = 1, radius = 1): Generator<Point> {

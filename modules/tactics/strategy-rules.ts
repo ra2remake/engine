@@ -230,6 +230,9 @@ export function parseStrategy(
           }
         : {}),
       ...(value.vertical !== undefined ? { vertical: integer(value.vertical, 'vertical', 1, 256) } : {}),
+      ...(flag(value.subjectToCliffs) ? { subjectToCliffs: true } : {}),
+      ...(flag(value.subjectToElevation) ? { subjectToElevation: true } : {}),
+      ...(flag(value.subjectToWalls) ? { subjectToWalls: true } : {}),
       ...(flag(value.arcing)
         ? {
             arcing: true,
@@ -631,6 +634,7 @@ export function parseStrategy(
         gapRadius: integer(d.gapRadius ?? 0, 'gapRadius', 0, 50),
         anchor: flag(d.anchor, group === 'structure'),
         wallRange: integer(d.wallRange ?? 0, 'wallRange', 0, 32),
+        ...(d.wallLevels !== undefined ? { wallLevels: integer(d.wallLevels, 'wallLevels', 2, 16) } : {}),
         adjacent: integer(d.adjacent ?? 2, 'adjacent', 0, 32),
         marine: flag(d.marine),
         capturable: flag(d.capturable, structure),

@@ -1,3 +1,4 @@
+import { cover, groundRange, lineOfFire } from './fire-line.js'
 import { onRail } from './base.js'
 import { airbornePosition } from './trajectory.js'
 import { sensorContact } from './detection.js'
@@ -8,11 +9,11 @@ import { airborne } from './displacement.js'
 import { routePoint } from './layers.js'
 import { submerged, disguise, concealed, recognizesUniform, pursuesSpy } from './disguise.js'
 import { canCharge, chargers, nearestBridge, passengerWeapon, tractorTarget } from './interaction.js'
-import { exploredCell } from './visibility.js'
+import { exploredCell, personalSight } from './visibility.js'
 import { Vicinity } from './spatial.js'
 import { allied } from './model.js'
 import type { GameWorld, Actor, ReadActor, ReadRules, Point } from './model.js'
-import { CELL, distanceSquared, position, sightOf, stage, stop, haltForAttack } from './model.js'
+import { CELL, distanceSquared, position, stage, stop, haltForAttack } from './model.js'
 import {
   surface,
   airHeight,
@@ -136,7 +137,7 @@ export function canSee(
   // firefight this avoids scanning every temporary flash from every gun.
   if (viewer && owner && viewer.owner === owner && !hidden && !diving) {
     const p = center(w.rules, viewer)
-    if (distanceSquared(p, nearest(p, at, d)) <= (sightOf(w.rules, viewer) * CELL) ** 2) return true
+    if (personalSight(w.rules, viewer, p, nearest(p, at, d))) return true
   }
   // An explored anchor already supplies ordinary vision unless an
   // enemy gap field can reach it. Check that one cell before building
@@ -188,7 +189,7 @@ export function canSee(
   const sees = (ally: ReadActor) => {
     if (ally.parts.missile || ally.parts.service?.mineRestUntil !== undefined) return false
     const p = center(w.rules, ally)
-    const squared = distanceSquared(p, nearest(p, at, d))
+    const cell = nearest(p, at, d)
     if (target && hidden)
       return detects(
         w.rules,
@@ -197,9 +198,9 @@ export function canSee(
         masked,
         !tagged(w.rules, ally.type, 'radar') ||
           !!(ally.owner && (ally.parts.service?.disabledUntil ?? 0) <= w.tick && !grid(ally.owner).low),
-        squared,
+        distanceSquared(p, cell),
       )
-    return squared <= (sightOf(w.rules, ally) * CELL) ** 2
+    return personalSight(w.rules, ally, p, cell)
   }
   // An attacking unit is usually its own spotter. Other observers are
   // still needed for long-range weapons and detecting hidden targets.
@@ -380,7 +381,7 @@ export function bombardWeapon(w: GameWorld, e: Actor, at: Point) {
     id,
     weapon,
     meta,
-    range: effectiveRange(set, weapon.range),
+    range: groundRange(surface(w), center(w.rules, e), at, effectiveRange(set, weapon.range), meta),
     air: false,
     load: set,
     shooters: 1,
@@ -626,6 +627,8 @@ function chooseGun(w: GameWorld, e: Actor, victim: Actor, set: Loadout | null) {
   if (gun?.air) {
     gun.range = antiAirRange(w, e, victim, gun.range)
     if (gun.range < 0) return null
+  } else if (gun?.meta.subjectToElevation) {
+    gun.range = groundRange(surface(w), position(e), position(victim), gun.range, gun.meta)
   }
   return gun
 }
@@ -660,7 +663,8 @@ export function canReachGround(rules: ReadRules, unit: Row, at: Point) {
         meta.ground &&
         weapon.mode === 'damage' &&
         dist >= meta.minimum ** 2 &&
-        dist <= effectiveRange(gun, weapon.range) ** 2
+        dist <= groundRange(rules, unit, at, effectiveRange(gun, weapon.range), meta) ** 2 &&
+        lineOfFire(rules, unit, at, meta) !== 'blocked'
       )
     }),
   )
@@ -701,9 +705,8 @@ export function canTarget(rules: ReadRules, unit: Row, victim: Row, force = fals
       !!m.landing || (rules.units[unit.type]!.movement === 'air' && !m.parked),
       air,
     )
-  const dist = inRange
-    ? projectedDistance(rules, unit, nearest(unit, victim, rules.strategy!.products[victim.type]!))
-    : 0
+  const aim = inRange ? nearest(unit, victim, rules.strategy!.products[victim.type]!) : victim
+  const dist = inRange ? projectedDistance(rules, unit, aim) : 0
   if (charge && set.secondary) return dist <= rules.weapons[set.secondary]!.range ** 2
   const dz =
     inRange && air && rules.strategy!.timing
@@ -723,7 +726,12 @@ export function canTarget(rules: ReadRules, unit: Row, victim: Row, force = fals
     return (
       !!choice &&
       !(screened && choice.weapon.mode === 'damage') &&
-      (!inRange || (dist >= choice.meta.minimum ** 2 && dist + dz * dz <= choice.range ** 2)) &&
+      (!inRange ||
+        (dist >= choice.meta.minimum ** 2 &&
+          (air
+            ? dist + dz * dz <= choice.range ** 2
+            : dist <= groundRange(rules, unit, aim, choice.range, choice.meta) ** 2 &&
+              lineOfFire(rules, unit, aim, choice.meta) !== 'blocked'))) &&
       !(
         choice.weapon.mode === 'control' &&
         (unit.owner === victim.owner || (!force && allied(rules, unit.owner, victim.owner)))
@@ -849,6 +857,10 @@ function automaticTarget(
   target: Actor,
   choice: NonNullable<ReturnType<typeof choose>>,
 ) {
+  if (!choice.air && (choice.meta.subjectToCliffs || choice.meta.subjectToWalls)) {
+    const from = center(w.rules, e)
+    if (cover(w, from, nearActor(w, from, target), choice) === 'blocked') return false
+  }
   if (!w.rules.strategy?.timing || !['damage', 'virus', 'airstrike'].includes(choice.meta.effect))
     return true
   // An infantry scan against vehicles first checks the *primary*
@@ -1083,14 +1095,15 @@ export function operational(
 
 // Area Guard has already issued a move to a firing cell. When
 // a different unit kills or infests the prey first, finish that
-// route, still checking obstructions and reserving each step.
+// route, still checking obstructions and reserving each step. A ramp
+// detour may also step out of sight. Finish the already known approach
+// without following the unseen target to its new location.
 export function finishApproach(w: GameWorld, e: Actor) {
   const s = service(e)
   const last = s.route.at(-1)
   if (
     !w.rules.strategy?.timing ||
-    !s.automatic ||
-    !s.guard ||
+    (!(s.automatic && s.guard) && !s.goal.endsWith(':fire')) ||
     s.plan ||
     last === undefined ||
     s.blocked >= 4 ||
@@ -1201,7 +1214,8 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
         canSee(w, e.owner, target, e, area, order.force)
       )
         continue
-      if ((!target || service(target).infected) && finishApproach(w, e)) continue
+      if ((!target || service(target).infected || s.goal.endsWith(':fire')) && finishApproach(w, e))
+        continue
       stop(e)
       s.blocked = 0
     }
@@ -1298,8 +1312,8 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
     const patrol =
       s.guard || !e.owner || pursue || s.retaliation || w.rules.map.match!.playersAttackNeutral
     const radius = areaGuard ? patrolRadius(w, e, set) : (unit.sight + (s.guard ? 2 : 0)) * CELL
-    // An ordinary Guard order cannot extend its weapon range. A
-    // shorter GuardRange restricts scanning, including the outer ring.
+    // The default Guard scan stays at the flat weapon range even on high
+    // ground. A longer explicit GuardRange can see into the bonus ring.
     const scanLimit = areaGuard
       ? radius
       : !patrol && !hunt && !advance && d.guardRange
@@ -1318,7 +1332,7 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
         : Math.min(
             (unit.sight + 15) * CELL,
             Math.max(
-              maximumRange(w, set),
+              maximumRange(w, set) + (d.guardRange && w.rules.map.levels ? 2 * CELL : 0),
               anticipate,
               (advance || (unit.speed && recognizesUniform(w.rules, e))) && !s.deployed
                 ? unit.sight * CELL

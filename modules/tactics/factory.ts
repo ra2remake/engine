@@ -1,4 +1,4 @@
-import { infantryDoor } from './foundation.js'
+import { driveable, footprint, infantryDoor, rampTurns, type Size } from './foundation.js'
 import { freePad } from './airfields.js'
 import type { Actor, GameWorld, Point, ReadActor } from './model.js'
 import { allied, facing, position, terrainSpeed, stop, same } from './model.js'
@@ -16,10 +16,8 @@ import {
   assignMiner,
   tagged,
 } from './base.js'
-import { driveable, footprint } from './foundation.js'
-import type { Size } from './foundation.js'
 
-type Door = { spawn: Point; target: Point | null; pad?: number }
+type Door = { spawn: Point; target: Point | null; pad?: number; path?: Point[] }
 
 // A central pad is shared by the vehicle and infantry queues. Opposing
 // teams must travel the same distance to reach their respective roads.
@@ -201,6 +199,71 @@ export class ProductionTraffic {
   }
 }
 
+// A vehicle uses the same paths during delivery and after a late obstruction.
+// It may only turn at the outer edge, even when a new building appears while
+// the gate is opening. Keep the old rally separate from this short route.
+function vehicleExit(
+  w: GameWorld,
+  factory: ReadActor,
+  type: string,
+  traffic: Pick<ReadonlySet<number>, 'has'>,
+  current?: Point,
+) {
+  const box = spec(w, factory),
+    origin = position(factory),
+    door = box.exit!
+  const spawn = { x: origin.x + door.x, y: origin.y + door.y }
+  const floor = surface(w),
+    speed = w.rules.units[type]!.movement
+  const ground = (p: Point) =>
+    !!terrainSpeed(floor, speed, p) && Math.abs(level(floor, p) - level(floor, origin)) <= 1
+  const available = (p: Point) =>
+    ground(p) && ((!!current && same(current, p)) || !traffic.has(pointKey(w, p)))
+  const ahead = (p: Point) => ({ x: p.x + door.dx, y: p.y + door.dy })
+  const ramp: Point[] = []
+  let out = spawn
+  while (driveable(origin, box, out)) {
+    ramp.push(out)
+    out = ahead(out)
+  }
+  if (
+    !ramp.length ||
+    (out.x >= origin.x &&
+      out.x < origin.x + box.width &&
+      out.y >= origin.y &&
+      out.y < origin.y + box.height)
+  )
+    return
+  // From a shoulder, come back to the lip to change lanes. Avoid
+  // rechecking cells behind a vehicle that has already passed them.
+  const index = current ? ramp.findIndex((q) => same(q, current)) : 0
+  const path = ramp.slice(index < 0 ? -1 : index + 1)
+  if ((!current && !available(spawn)) || !path.every(available)) return
+  if (available(out)) {
+    path.push(out)
+    const front = ahead(out)
+    if (available(front) && Math.abs(level(floor, front) - level(floor, out)) <= 1) path.push(front)
+    return { spawn, target: path.at(-1)!, path }
+  }
+  const turns = rampTurns(origin, box, out).filter(
+    ({ via, target, corners }) => available(via) && ground(target) && (!corners || corners.every(ground)),
+  )
+  // Use a free lane before displacing a parked unit.
+  const turn = turns.find((t) => available(t.target))
+  if (turn) {
+    if (current && same(current, turn.via)) path.length = 0
+    else path.push(turn.via)
+    path.push(turn.target)
+    return { spawn, target: turn.target, path }
+  }
+  if (
+    (ground(out) && clearDoor(w, origin, box, out, factory.owner)) ||
+    turns.some(({ target }) => clearDoor(w, origin, box, target, factory.owner))
+  )
+    return 'clearing' as const
+  return undefined
+}
+
 // Check the whole ramp and the first exterior cell before materialising a unit.
 function release(
   w: GameWorld,
@@ -230,6 +293,7 @@ function release(
   const allowed = (p: Point) => !!terrainSpeed(surface(w), speed, p) && !traffic.has(pointKey(w, p))
   const ahead = (p: Point) => ({ x: p.x + door.dx, y: p.y + door.dy })
   const ramp = (post || unit.group === 'vehicle') && driveable(origin, box, at)
+  if (ramp && !post && w.rules.strategy?.timing) return vehicleExit(w, factory, type, traffic)
   let out = at
   while (inside(out)) {
     if (ramp && (!allowed(out) || !driveable(origin, box, out))) return
@@ -403,7 +467,15 @@ export function deliver(w: GameWorld, factory: ReadActor, type: string, phase = 
   const rally = set && terrainSpeed(surface(w), w.rules.units[type]!.movement, set) ? { ...set } : null
   if (door.target) {
     // Units spawn already pointing out of the factory.
-    s.facing = facing(door.spawn, door.target)
+    s.facing = facing(door.spawn, door.path?.[0] ?? door.target)
+    if (door.path) {
+      if (s.hull !== undefined) s.hull = s.facing * 32
+      // Use normal movement and reservations, including when a new blocker
+      // appears during the gate animation. Do not path through a side wall.
+      s.goal = pointKey(w, door.target) + ':0'
+      s.route = door.path.map((p) => pointKey(w, p))
+      s.retryAt = w.tick + (duration ?? 0)
+    }
     s.mission = { kind: 'exit', target: door.target, rally }
     e.parts.order = { kind: 'move', destination: door.target }
   } else if (rally && door.pad === undefined && !tagged(w.rules, type, 'miner'))
@@ -422,6 +494,18 @@ export function onRamp(w: GameWorld, e: Actor) {
     return p.x >= at.x && p.x < at.x + box.width && p.y >= at.y && p.y < at.y + box.height
   }
   return box.producers.includes('vehicle') && driveable(position(building), box, position(e))
+}
+export function onVehicleRamp(w: GameWorld, e: Actor) {
+  const s = service(e)
+  if (
+    s.mission?.kind !== 'exit' ||
+    !w.rules.strategy?.timing ||
+    spec(w, e).group !== 'vehicle' ||
+    !onRamp(w, e)
+  )
+    return false
+  const base = w.get(s.factory)!
+  return !!spec(w, base).exit && !tagged(w.rules, base.type, 'command-post')
 }
 export function finishDeparture(w: GameWorld, e: Actor) {
   const s = service(e),
@@ -442,6 +526,20 @@ export function finishDeparture(w: GameWorld, e: Actor) {
         m.target = exit
         e.parts.order = { kind: 'move', destination: exit }
       }
+      return
+    }
+    if (onVehicleRamp(w, e)) {
+      if (s.retryAt > w.tick) return
+      const lane = vehicleExit(w, base, e.type, occupiedCells(w, base.id), position(e))
+      if (!lane || lane === 'clearing') {
+        s.retryAt = w.tick + 12
+        return
+      }
+      s.blocked = 0
+      m.target = lane.target
+      s.goal = pointKey(w, lane.target) + ':0'
+      s.route = lane.path.map((q) => pointKey(w, q))
+      e.parts.order = { kind: 'move', destination: lane.target }
       return
     }
     const out = { x: p.x + door.x, y: p.y + door.y }

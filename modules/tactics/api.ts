@@ -26,6 +26,7 @@ export {
   acceptsRally,
   unitLane,
   driveable,
+  rampTurns,
   building,
   footprint,
   siteOrigin,
