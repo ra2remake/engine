@@ -160,6 +160,9 @@ function grid(rules: ReadRules, movement: string) {
   for (const [key, value] of lower) {
     const k = plane + (Math.floor(key / width) + 1) * stride + (key % width) + 1,
       step = costs[value[0]!]!
+    // A ship cannot drive on the road, but adjacent() needs its actual
+    // elevation to choose the lower plane, including at sea level zero.
+    levels![k - plane] = parseInt(rules.map.levels![Math.floor(key / width)]![key % width]!, 32)
     levels![k] = parseInt(value[1]!, 32)
     straight[k] = step.straight
     diagonal[k] = step.diagonal

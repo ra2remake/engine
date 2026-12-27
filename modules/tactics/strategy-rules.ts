@@ -98,6 +98,9 @@ function missionTiming(data: Record<string, unknown>, harvest: number): NonNulla
     ...(data.moveMissionRate !== undefined
       ? { moveMissionRate: integer(data.moveMissionRate, 'moveMissionRate', 1, 3600) }
       : {}),
+    ...(data.unloadMissionRate !== undefined
+      ? { unloadMissionRate: integer(data.unloadMissionRate, 'unloadMissionRate', 1, 3600) }
+      : {}),
     ...(data.attackMissionRate !== undefined
       ? { attackMissionRate: integer(data.attackMissionRate, 'attackMissionRate', 1, 3600) }
       : {}),

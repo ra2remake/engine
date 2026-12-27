@@ -1,4 +1,5 @@
-import { surface, shedParasite } from './base.js'
+import { surface, shedParasite, sameLayer } from './base.js'
+import { routeKey } from './layers.js'
 import { allied } from './model.js'
 import { entryDuration, infantryOffset, walkStep } from './walking.js'
 import { groundOccupied, dockingObstacles, Occupation } from './occupation.js'
@@ -12,6 +13,7 @@ import {
   placement,
   building,
   gridFor,
+  inReach,
   center,
   emitUnit,
   findExit,
@@ -41,7 +43,10 @@ export function navigate(e: Actor, target: Point) {
   if (step) e.parts.motor = step
   service(e).blocked = 0
   if (step || !same(position(e), target))
-    e.parts.order = { kind: 'move', destination: { x: target.x, y: target.y } }
+    e.parts.order = {
+      kind: 'move',
+      destination: { x: target.x, y: target.y, ...(target.under ? { under: true as const } : {}) },
+    }
 }
 
 function fieldGrowth(w: GameWorld) {
@@ -1209,12 +1214,7 @@ export function approach(
 ) {
   const s = service(e),
     order = e.parts.order
-  if (
-    s.blocked < 3 &&
-    order.kind === 'move' &&
-    distanceSquared(order.destination, nearActor(w, order.destination, target)) <= 2 * CELL * CELL
-  )
-    return
+  if (s.blocked < 3 && order.kind === 'move' && inReach(w, e, order.destination, target)) return
   const d = spec(w, target),
     origin = pointKey(w, position(target)),
     width = w.rules.map.width,
@@ -1231,9 +1231,17 @@ export function approach(
           : { first: origin - width - 1, last: origin + width * d.height + d.width },
       ),
     p = position(e)
-  const cells = [...ring(position(target), d.width, d.height)].filter(
-    (c) => terrainSpeed(surface(w), w.rules.units[e.type]!.movement, c) && !busy.has(pointKey(w, c)),
-  )
+  const cells: Point[] = []
+  const terrain = surface(w)
+  for (const at of ring(position(target), d.width, d.height)) {
+    const c = air ? at : sameLayer(terrain, position(target), at)
+    if (
+      terrainSpeed(terrain, w.rules.units[e.type]!.movement, c) &&
+      !busy.has(routeKey(width, terrain.map.height, c)) &&
+      inReach(w, e, c, target)
+    )
+      cells.push(c)
+  }
   if (entering && w.rules.strategy!.timing && building(d) && spec(w, e).group === 'infantry') {
     // The entry order aims at the foundation's centre. Stop pathfinding
     // one step outside the occupied footprint, then walk into the door.

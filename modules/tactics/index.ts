@@ -6,7 +6,7 @@ import { exploration, explore } from './visibility.js'
 import { check } from '../../packages/contracts/data.js'
 import type { Setup } from '../../packages/simulation/world.js'
 import type { Rules, Tactics } from './model.js'
-import { spawnUnit } from './model.js'
+import { spawnUnit, terrainSpeed } from './model.js'
 import { movement } from './movement.js'
 import { combat } from './combat.js'
 import {
@@ -22,7 +22,16 @@ import { productionSettlement } from './production.js'
 import { operations } from './operations.js'
 import { battleCombat } from './battle-combat.js'
 import { navigation } from './navigation.js'
-import { building, initializeEconomy, occupationBenefits, assignMiner, tagged } from './base.js'
+import {
+  building,
+  initializeEconomy,
+  occupationBenefits,
+  assignMiner,
+  tagged,
+  occupiedCells,
+  pointKey,
+  surface,
+} from './base.js'
 import { validate } from './validation.js'
 
 export function tacticsSetup(
@@ -102,7 +111,7 @@ export function tacticsSetup(
         if (
           w.rules.strategy?.timing &&
           actor.parts.service &&
-          ((spawn.mission && spawn.mission !== 'Move' && strategy!.products[actor.type]!.jumpjet) ||
+          ((spawn.mission && strategy!.products[actor.type]!.jumpjet) ||
             tagged(w.rules, actor.type, 'airport-bound') ||
             tagged(w.rules, actor.type, 'carrier-plane'))
         )
@@ -118,6 +127,18 @@ export function tacticsSetup(
       if (w.rules.strategy)
         for (const e of w.entities()) {
           const d = w.rules.strategy.products[e.type]!
+          const s = e.parts.service!
+          if (
+            s.parked &&
+            d.jumpjet &&
+            tagged(w.rules, e.type, 'transport') &&
+            (!terrainSpeed(surface(w), 'track', e.parts.position) ||
+              occupiedCells(w, e.id).has(pointKey(w, e.parts.position)))
+          ) {
+            // A mission can start over water or over an occupied pad.
+            s.parked = false
+            s.flight = { height: d.jumpjet.height, speed: 0, launch: 1 }
+          }
           // An assigned house alone does not start an oil derrick.
           if (e.owner && (d.initial || d.grants.length) && !(d.needsEngineer && d.income))
             occupationBenefits(w, e, e.owner, true)

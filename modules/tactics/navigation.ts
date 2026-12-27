@@ -1,4 +1,4 @@
-import { movingDistance } from './trajectory.js'
+import { airbornePosition, movingDistance } from './trajectory.js'
 import { movingCenter } from './travel.js'
 import { collectSupplies } from './environment.js'
 import { bendHull, bendTrack, nextBend } from './drive.js'
@@ -8,10 +8,11 @@ import {
   changeDeployment,
   hover,
   flightStride,
+  holdFlight,
   hoverStride,
   settleFlight,
   steerJet,
-  steerDisc,
+  steerOverBuilding,
 } from './flight.js'
 import { flyFighter } from './fighter.js'
 import { advanceFlyby, redirectStrike } from './flyby.js'
@@ -23,7 +24,8 @@ import { pursuesSpy } from './disguise.js'
 import { onRamp } from './factory.js'
 import { trained } from './veterancy.js'
 import { allied } from './model.js'
-import { Occupation, jump } from './occupation.js'
+import { Occupation, flightSurface, jump } from './occupation.js'
+import { landingCell } from './transport.js'
 import type { Command } from '../../packages/contracts/protocol.js'
 import type { System } from '../../packages/simulation/world.js'
 import type { Actor, GameWorld, Point, Tactics } from './model.js'
@@ -34,12 +36,15 @@ import {
   position,
   same,
   stop,
+  leaveRoof,
   haltForAttack,
   distanceSquared,
   terrainSpeed,
 } from './model.js'
 import {
   surface,
+  airborneBalloon,
+  sameLayer,
   intactObstacle,
   lightWall,
   brokenDeck,
@@ -137,6 +142,25 @@ function destination(w: GameWorld, e: Actor, c: Command) {
   if (!at) return null
   const move = w.rules.units[e.type]!.movement
   const key = pointKey(w, at)
+  if (w.rules.map.match!.underDeck?.[key] && move !== 'air') {
+    const floor = surface(w)
+    const below = sameLayer(floor, position(e), at)
+    if (
+      below.under &&
+      terrainSpeed(floor, move, below) &&
+      (!terrainSpeed(floor, move, at) || terrainSpeed(floor, 'marine', position(e)))
+    )
+      return below
+  }
+  if (
+    move === 'air' &&
+    spec(w, e).jumpjet &&
+    tagged(w.rules, e.type, 'transport') &&
+    !same(at, position(e)) &&
+    terrainSpeed(surface(w), 'air', at) &&
+    terrainSpeed(surface(w), 'track', at)
+  )
+    return landingCell(w, e, at, new Occupation(w)) ?? at
   // Shore tiles can carry a hovercraft, but not its passengers. When a
   // beach or a blocked landing is clicked, prefer a free land tile to a
   // shorter path ending in the water. Do not cross disconnected cliffs.
@@ -312,6 +336,19 @@ function order(w: GameWorld, c: Command) {
   }
   return null
 }
+// Stable quarter-cell spacing keeps the bombers visible without moving
+// their bomb racks outside the fuse area of a one-cell target.
+const roofOffsets = [
+  [0, 0],
+  [-64, 0],
+  [64, 0],
+  [0, -64],
+  [0, 64],
+  [-64, 64],
+  [64, -64],
+  [-64, -64],
+  [64, 64],
+] as const
 function goal(w: GameWorld, e: Actor) {
   const o = e.parts.order
   if (o.kind === 'bombard') {
@@ -337,12 +374,17 @@ function goal(w: GameWorld, e: Actor) {
   const from = center(w.rules, e),
     at = nearActor(w, from, target)
   if (choice.meta.effect === 'drain' && w.rules.strategy!.timing && spec(w, e).jumpjet)
-    return { at, range: 0, drain: target }
+    return { at, range: 0, roof: target, drain: true }
   if (
     choice.meta.vertical &&
     (service(e).flight || !service(e).automatic || distanceSquared(from, at) > choice.range ** 2)
-  )
+  ) {
+    // Release starts near the foundation, but the final hovering position
+    // is its exact centre. Stopping on the first corner clips large hits.
+    if (w.rules.strategy!.timing && spec(w, e).jumpjet && building(spec(w, target)))
+      return { at, range: 0, roof: target }
     return { at, range: 0, drop: choice.range }
+  }
   // A strafing plane continues toward the target while dropping its load.
   if (service(e).wing && service(e).burst && choice.meta.strafeSalvos)
     return { at, range: Math.max(CELL, choice.meta.minimum) }
@@ -547,7 +589,7 @@ function route(w: GameWorld, e: Actor, to: Point, range: number, occupation: Occ
   // A formation may be ordered to a single cell. Settle near an occupied
   // destination, while reserving exact docking positions for harvesters.
   const occupied = reservations ?? occupation.obstacles(e)
-  const busy = range === 0 && occupied.has(pointKey(w, to))
+  const busy = range === 0 && occupied.has(routeKey(width, height, to))
   const host = busy && s.mission?.kind === 'enter' ? w.get(s.mission.target) : undefined
   if (host && tagged(w.rules, host.type, 'depot') && spec(w, e).group === 'vehicle') {
     s.retryAt = w.tick + 5
@@ -641,6 +683,9 @@ export const navigation: System<Tactics> = {
   update(w) {
     moves.delete(w)
     let occupation: Occupation | undefined
+    let sky: ReturnType<typeof flightSurface> | undefined
+    let roofSlots: Map<number, number> | undefined
+    const terrain = () => (sky ??= flightSurface(w))
     const actors = w.roster()
     for (const e of actors) {
       if (!w.remains(actors, e)) continue
@@ -679,8 +724,36 @@ export const navigation: System<Tactics> = {
           flyFighter(w, e, (occupation ??= new Occupation(w)))
         continue
       }
-      if (s.flight && (e.parts.order.kind === 'idle' || s.deployed || (s.parked && !spec(w, e).jumpjet)))
-        settleFlight(s, spec(w, e), tagged(w.rules, e.type, 'deploy-to-land'))
+      if (s.flight && (s.lift || s.frozenUntil > w.tick || s.disabledUntil > w.tick)) continue
+      if (
+        s.flight &&
+        (e.parts.order.kind === 'idle' || s.deployed || (s.parked && !spec(w, e).jumpjet))
+      ) {
+        const d = spec(w, e)
+        const roof = d.jumpjet
+          ? terrain().roof(position(e), s.flight.departing ? s.factory : undefined)
+          : 0
+        if (d.jumpjet && tagged(w.rules, e.type, 'transport') && (!s.parked || s.flight.departing)) {
+          // Ground traffic can take the chosen cell during the approach.
+          // Recheck before touchdown, without reserving the whole route.
+          const pad =
+            terrainSpeed(surface(w), 'track', position(e)) &&
+            landingCell(w, e, position(e), (occupation ??= new Occupation(w)))
+          if (!pad) {
+            if (s.mission?.kind === 'unload') s.mission = null
+            holdFlight(s, d.jumpjet, roof)
+            s.parked = false
+            continue
+          }
+          if (!same(position(e), pad)) {
+            navigate(e, pad)
+            continue
+          }
+        }
+        settleFlight(s, d, tagged(w.rules, e.type, 'deploy-to-land'), roof)
+        if (s.parked && !s.flight && d.jumpjet && tagged(w.rules, e.type, 'transport'))
+          occupation = undefined
+      }
       if (s.deployment && advanceDeployment(s, w.tick, spec(w, e).deployment)) continue
       // Keep stopped-between-cells and scripted patrols on the full path.
       if (
@@ -749,39 +822,49 @@ export const navigation: System<Tactics> = {
         if (s.halt.credit <= 0) delete s.halt
         continue
       }
-      if (end?.drain) {
-        const site = end.drain,
+      if (end?.roof) {
+        const site = end.roof,
           d = spec(w, site),
           corner = position(site),
           jet = spec(w, e).jumpjet!
         const top = Math.max(100, Math.trunc((unit.speed * s.speedBoost) / 100))
         occupation ??= new Occupation(w)
         const prior = s.flight?.disc,
-          oldX = prior?.x ?? p.x * 256,
-          oldY = prior?.y ?? p.y * 256
-        if (!prior || prior.target !== site.id || (!prior.arrived && w.tick >= s.scanAfter))
+          start = prior ?? airbornePosition(e),
+          oldX = start.x,
+          oldY = start.y
+        if (
+          end.drain &&
+          (!prior || prior.target !== site.id || (!prior.arrived && w.tick >= s.scanAfter))
+        )
           s.scanAfter =
             w.tick +
             (w.rules.strategy!.timing!.attackMissionRate ?? 14) +
             w.random.below('weapon:disc-mission', 3)
-        const next = steerDisc(
+        const slots = (roofSlots ??= new Map())
+        const slot = slots.get(site.id) ?? 0
+        slots.set(site.id, slot + 1)
+        const [ox, oy] = roofOffsets[slot % roofOffsets.length]!
+        const next = steerOverBuilding(
           s,
           jet,
           top,
           p,
+          start,
           site.id,
-          corner.x * 256 + (d.width - 1) * 128,
-          corner.y * 256 + (d.height - 1) * 128,
-          occupation,
+          Math.max(0, Math.min((w.rules.map.width - 1) * 256, corner.x * 256 + (d.width - 1) * 128 + ox)),
+          Math.max(
+            0,
+            Math.min((w.rules.map.height - 1) * 256, corner.y * 256 + (d.height - 1) * 128 + oy),
+          ),
+          terrain(),
         )
         motor.credit = 0
         motor.next = null
         delete s.halt
         if (s.flight?.height) s.parked = false
         if (!same(p, next)) {
-          // A second disc waits outside an occupied air cell. It cannot
-          // overwrite the first link or share its roof position.
-          if (occupation.air.has(pointKey(w, next))) {
+          if (occupation.air.has(pointKey(w, next)) && !airborneBalloon(w.rules, e)) {
             const c = s.flight!.disc!
             c.x = oldX
             c.y = oldY
@@ -790,6 +873,7 @@ export const navigation: System<Tactics> = {
             continue
           }
           s.flightHeading = s.facing = facing(p, next)
+          terrain().cross(e, next)
           occupation.move(e, next)
           w.emit('unit:moved', { entity: e.id, unit: e.type, owner: e.owner, ...next })
           for (const [zone, at] of Object.entries(w.rules.map.zones))
@@ -798,7 +882,7 @@ export const navigation: System<Tactics> = {
         }
         continue
       }
-      if (s.flight?.disc) delete s.flight.disc
+      if (s.flight?.disc) leaveRoof(e)
       if (end?.shift && s.walk) {
         occupation ??= new Occupation(w)
         const slots = [2, 3, 4].filter(
@@ -831,7 +915,7 @@ export const navigation: System<Tactics> = {
         motor.credit = 0
         delete s.throttle
         delete s.hoverThrottle
-        if (e.parts.order.kind === 'attack') {
+        if (e.parts.order.kind === 'attack' || e.parts.order.kind === 'bombard') {
           const jet = spec(w, e).jumpjet
           if (jet && s.ascendAt !== undefined && w.tick >= s.ascendAt) {
             s.flight ??= { height: 0, speed: 0, launch: 1 }
@@ -839,8 +923,10 @@ export const navigation: System<Tactics> = {
             delete s.ascendAt
           }
           if (s.flight) {
-            s.flight.speed = 0
-            if (jet && !s.deployed) s.flight.height = Math.min(jet.height, s.flight.height + jet.climb)
+            // Holding over the target must keep the same vertical speed
+            // as the approach, even when the building disappears.
+            const roof = jet ? terrain().roof(p, s.flight.departing ? s.factory : undefined) : 0
+            holdFlight(s, jet, Math.max(roof, end?.drop ? 85 : 0))
           }
         }
         if (e.parts.order.kind === 'move') {
@@ -1063,19 +1149,8 @@ export const navigation: System<Tactics> = {
             const moving = e.parts.order.kind === 'move'
             // The open launch bay is not an obstacle. Counting its roof
             // here sends a new jumpjet above cruise, then back down.
-            const factory = s.flight?.departing ? w.get(s.factory) : undefined
-            const onPad = (at: Point) =>
-              factory &&
-              at.x >= position(factory).x &&
-              at.x < position(factory).x + spec(w, factory).width &&
-              at.y >= position(factory).y &&
-              at.y < position(factory).y + spec(w, factory).height
-            if (s.flight?.departing && !onPad(p)) delete s.flight.departing
             const clearance = def.jumpjet
-              ? Math.max(
-                  onPad(next) ? 0 : occupation.roof(next.x, next.y),
-                  onPad(p) ? 0 : Math.floor(occupation.roof(p.x, p.y) / 2),
-                )
+              ? terrain().clearance(p, next, s.flight?.departing ? s.factory : undefined)
               : 0
             stride = flightStride(
               s,
@@ -1083,7 +1158,8 @@ export const navigation: System<Tactics> = {
               timing,
               stride,
               remaining,
-              moving,
+              moving &&
+                (!tagged(w.rules, e.type, 'transport') || !!terrainSpeed(surface(w), 'track', end.at)),
               remaining * 100 <= (end.drop ?? 0),
               clearance,
               tagged(w.rules, e.type, 'deploy-to-land'),
@@ -1136,6 +1212,7 @@ export const navigation: System<Tactics> = {
       s.route.shift()
       s.blocked = 0
       if (s.flight?.origin) delete s.flight.origin
+      if (s.flight && spec(w, e).jumpjet) terrain().cross(e, next)
       occupation.move(e, next)
       w.emit('unit:moved', { entity: e.id, unit: e.type, owner: e.owner, ...next })
       for (const [zone, at] of Object.entries(w.rules.map.zones))

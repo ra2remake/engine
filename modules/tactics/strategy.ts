@@ -476,6 +476,7 @@ export interface Strategy {
     guardRate?: number
     attackMissionRate?: number
     moveMissionRate?: number
+    unloadMissionRate?: number
     guardMissionRate?: number
     areaGuardRate?: number
     guardAARate?: number
@@ -750,8 +751,10 @@ export interface Service extends Experience {
     speed: number
     launch: number
     departing?: true
+    /** Offset in the reserved cell at takeoff or the end of a roof approach. */
     origin?: Point
     fighter?: Fighter
+    // The saved disc course also guides bombers over a building's centre.
     disc?: Turn & { x: number; y: number; target: number; arrived: boolean }
     steering?: Turn & { leg: number; slot: number; x: number; y: number }
   }

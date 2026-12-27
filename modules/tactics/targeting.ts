@@ -294,7 +294,9 @@ export function canSee(
 }
 
 function water(rules: ReadRules, p: Point) {
-  const cell = rules.map.tiles[p.y]?.[p.x]
+  const cell = p.under
+    ? rules.map.match?.underDeck?.[p.y * rules.map.width + p.x]?.[0]
+    : rules.map.tiles[p.y]?.[p.x]
   return !!cell && !!rules.terrain[cell]!.marine
 }
 function canEngage(
@@ -581,6 +583,14 @@ function choose(w: GameWorld, e: Actor, victim: Actor, set: Loadout | null) {
   if (ready) ready.shooters = shooters
   return ready ?? first
 }
+// A raised road screens direct fire between the upper and lower routes.
+// Keep the approaches at ground level connected to the road beneath it.
+function throughDeck(rules: ReadRules, from: Point, to: Point, shooterAir: boolean, targetAir: boolean) {
+  if (from.under === to.under) return false
+  const low = from.under ? from : to
+  const high = from.under ? to : from
+  return (from.under ? targetAir : shooterAir) || level(rules, high) > level(rules, low) + 1
+}
 function chooseGun(w: GameWorld, e: Actor, victim: Actor, set: Loadout | null) {
   if (onRail(w, victim)) return null
   if (set && set.type === e.type && set.secondary && canCharge(w.rules, e, victim)) {
@@ -607,6 +617,12 @@ function chooseGun(w: GameWorld, e: Actor, victim: Actor, set: Loadout | null) {
       victim.parts.control.controller !== null ||
       !!victim.parts.control.links.length,
   })
+  if (
+    gun?.weapon.mode === 'damage' &&
+    (position(e).under || position(victim).under) &&
+    throughDeck(surface(w), position(e), position(victim), airborne(w, e), gun.air)
+  )
+    return null
   if (gun?.air) {
     gun.range = antiAirRange(w, e, victim, gun.range)
     if (gun.range < 0) return null
@@ -676,6 +692,15 @@ export function canTarget(rules: ReadRules, unit: Row, victim: Row, force = fals
   const air = !!v?.lifted
     ? m.tractor?.target !== victim.id
     : !!v?.landing || (rules.units[victim.type]!.movement === 'air' && !v?.parked)
+  const screened =
+    (unit.under || victim.under) &&
+    throughDeck(
+      rules,
+      unit,
+      victim,
+      !!m.landing || (rules.units[unit.type]!.movement === 'air' && !m.parked),
+      air,
+    )
   const dist = inRange
     ? projectedDistance(rules, unit, nearest(unit, victim, rules.strategy!.products[victim.type]!))
     : 0
@@ -697,6 +722,7 @@ export function canTarget(rules: ReadRules, unit: Row, victim: Row, force = fals
     })
     return (
       !!choice &&
+      !(screened && choice.weapon.mode === 'damage') &&
       (!inRange || (dist >= choice.meta.minimum ** 2 && dist + dz * dz <= choice.range ** 2)) &&
       !(
         choice.weapon.mode === 'control' &&

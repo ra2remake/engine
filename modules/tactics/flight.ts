@@ -1,4 +1,5 @@
 import type { Product, Service, Strategy } from './strategy.js'
+import type { flightSurface } from './occupation.js'
 import { cosine, sine, direction, turn, turnScale } from './angles.js'
 import { infantryOffset } from './walking.js'
 import { CELL, DIAGONAL, type GameWorld, type Actor } from './model.js'
@@ -83,6 +84,13 @@ export function planeFall(
   return { duration, x: point.x + motion.x, y: point.y + motion.y }
 }
 
+// An airborne map unit may have no previous locomotor update. Use the
+// same cruise height as targeting and rendering on its first command.
+export function flightState(s: Service, jet: Product['jumpjet']) {
+  const airborne = jet && !s.parked
+  return (s.flight ??= { height: airborne ? jet.height : 0, speed: 0, launch: airborne ? 1 : 0 })
+}
+
 // Keep the vertical state independent of the tile reservation. A new
 // destination in mid-air must not trigger another take-off.
 export function flightStride(
@@ -99,7 +107,7 @@ export function flightStride(
   const jet = d.jumpjet
   const height = jet?.height ?? (d.fixedWing ? timing.flightLevel : undefined)
   if (!height || s.sortie || s.wing) return stride
-  const flight = (s.flight ??= { height: 0, speed: 0, launch: 0 })
+  const flight = flightState(s, jet)
   const top = Math.max(1, Math.floor(stride / 100))
   if (jet) {
     if (!flight.launch) {
@@ -109,7 +117,7 @@ export function flightStride(
     // The climb is applied after deciding whether the engine can move.
     const airborne = flight.height >= clearance + Math.floor(height / 2)
     // A bomber over a ground target climbs one original elevation step.
-    let level = height + (bombing ? 85 : 0),
+    let level = height,
       goal = top
     if (airborne && land && !jet.balloon) {
       if (remaining < 25) return Math.max(1, remaining * 100)
@@ -124,7 +132,8 @@ export function flightStride(
     // DeployToLand keeps the ordinary horizontal approach and braking.
     // Until deployment only the altitude regulator stays at cruise.
     if (hoverUntilDeployment && land) level = height
-    flight.height = approach(flight.height, level + clearance, jet.climb)
+    const target = level + Math.max(bombing ? 85 : -Math.floor(level / 2), clearance)
+    flight.height = approach(flight.height, target, jet.climb)
     if (!airborne) return 0
     // Acceleration and braking differ. Passing the desired speed can
     // reverse the regulator in the same tick (native 0x54d138).
@@ -146,29 +155,31 @@ export function flightStride(
   return flight.speed
 }
 
-// A disc uses the geometric roof centre, including half-cell offsets.
+// Draining and bombing use the geometric roof centre, including half cells.
 // Sample one cell ahead during the approach. The rear edge contributes
 // half height when the front of the course is already beyond a building.
-export function steerDisc(
+export function steerOverBuilding(
   s: Service,
   jet: NonNullable<Product['jumpjet']>,
   stride: number,
   origin: { x: number; y: number },
+  start: { x: number; y: number },
   target: number,
   tx: number,
   ty: number,
-  field: { roof(x: number, y: number): number; w: { rules: { map: { width: number; height: number } } } },
+  field: ReturnType<typeof flightSurface>,
 ) {
-  const f = (s.flight ??= { height: 0, speed: 0, launch: 0 })
+  const f = flightState(s, jet)
   const c = (f.disc ??= {
-    x: origin.x * 256,
-    y: origin.y * 256,
-    bearing: 16384,
+    x: start.x,
+    y: start.y,
+    bearing: (s.flightHeading ?? 2) * 8192,
     remaining: 0,
     step: 0,
     target,
     arrived: false,
   })
+  if (f.origin) delete f.origin
   if (c.target !== target) {
     c.arrived = false
     c.target = target
@@ -180,12 +191,13 @@ export function steerDisc(
   const dx = tx - c.x,
     dy = ty - c.y
   const distance = Math.trunc(Math.sqrt(dx * dx + dy * dy))
-  const gx = Math.round(c.x / 256),
-    gy = Math.round(c.y / 256)
   const front = distance
-    ? field.roof(gx + Math.round(dx / distance), gy + Math.round(dy / distance))
-    : field.roof(gx, gy)
-  const clearance = Math.max(front, Math.floor(field.roof(gx, gy) / 2))
+    ? { x: origin.x + Math.round(dx / distance), y: origin.y + Math.round(dy / distance) }
+    : origin
+  const clearance = Math.max(
+    -Math.floor(jet.height / 2),
+    field.clearance(origin, front, f.departing ? s.factory : undefined),
+  )
   const airborne = f.height >= clearance + Math.floor(jet.height / 2)
   const theta = (16383 - ((direction(c) << 16) >> 16)) / turnScale
   f.height = approach(f.height, jet.height + clearance, jet.climb)
@@ -204,7 +216,7 @@ export function steerDisc(
     if (f.speed < goal) f.speed = Math.min(top * 100, f.speed + jet.acceleration * 100)
     if (f.speed > goal) f.speed = Math.max(0, f.speed - jet.acceleration * 150)
     const speed = Math.trunc(f.speed / 100),
-      { width, height } = field.w.rules.map
+      { width, height } = field
     c.x = Math.max(0, Math.min((width - 1) * 256, c.x + Math.floor(speed * cosine(theta))))
     c.y = Math.max(0, Math.min((height - 1) * 256, c.y + Math.floor(-speed * sine(theta))))
     // The 0x54c163 comparison is after the planar advance.
@@ -285,13 +297,25 @@ export function advanceDeployment(s: Service, now: number, art: Product['deploym
   return false
 }
 
-export function settleFlight(s: Service, d: Aircraft, hoverUntilDeployment = false) {
+export function holdFlight(s: Service, jet: Product['jumpjet'], clearance: number) {
+  const f = s.flight!
+  f.speed = 0
+  if (jet && !s.deployed) {
+    f.height = approach(f.height, jet.height + clearance, jet.climb)
+    if (f.height) s.parked = false
+  }
+}
+
+export function settleFlight(s: Service, d: Aircraft, hoverUntilDeployment = false, clearance = 0) {
   const f = s.flight
   if (!f) return
   f.speed = 0
   const jet = d.jumpjet
-  if (jet?.balloon || (!s.parked && !s.deployed && (hoverUntilDeployment || s.burst))) {
-    if (jet) f.height = approach(f.height, jet.height, jet.climb)
+  // A Stop on the delivery tick cancels the horizontal order only.
+  // A gunship has to lift clear of the factory even before its first stride.
+  const hover = (!s.parked || f.departing) && !s.deployed && (hoverUntilDeployment || s.burst)
+  if (jet?.balloon || hover) {
+    holdFlight(s, jet, clearance)
     return
   }
   if (!jet && !s.parked) return

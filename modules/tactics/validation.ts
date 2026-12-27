@@ -9,7 +9,7 @@ import { pulledCell } from './magnetic.js'
 import { pullPosition } from './displacement.js'
 import { building, driveable, repairBay, mineDoor } from './foundation.js'
 import { allied, same } from './model.js'
-import { surface, footprint, landedEmplacement } from './base.js'
+import { surface, footprint, airborneBalloon, landedEmplacement } from './base.js'
 import { lanes, specials, queueLimit } from './strategy.js'
 import { canonical, check, identifier, integer, record } from '../../packages/contracts/data.js'
 import type { System } from '../../packages/simulation/world.js'
@@ -457,7 +457,13 @@ export const validate: System<Tactics> = {
         if (s.guardAt !== undefined) integer(s.guardAt, 'guardAt', 0)
         if (s.ascendAt !== undefined) integer(s.ascendAt, 'ascendAt', 0)
         if (s.mission?.kind === 'unload')
-          check(d.jumpjet && !d.jumpjet.balloon && s.mission.target === null, 'INVALID_UNLOAD')
+          check(
+            def.tags.includes('transport') &&
+              !d.jumpjet?.balloon &&
+              s.mission.target === null &&
+              s.passengers.length > 0,
+            'INVALID_UNLOAD',
+          )
         if (s.flight) {
           const height =
             d.jumpjet?.height ?? (d.fixedWing ? rules.strategy.timing?.flightLevel : undefined)
@@ -465,7 +471,7 @@ export const validate: System<Tactics> = {
           if (s.flight.departing !== undefined)
             check(s.flight.departing === true && d.jumpjet && s.factory > 0, 'INVALID_FACTORY_LAUNCH')
           if (s.flight.origin) {
-            check(d.group === 'infantry' && d.jumpjet, 'INVALID_LAUNCH')
+            check(d.jumpjet && (d.group === 'infantry' || d.jumpjet.balloon), 'INVALID_LAUNCH')
             integer(s.flight.origin.x, 'origin.x', -128, 127)
             integer(s.flight.origin.y, 'origin.y', -128, 127)
           }
@@ -496,7 +502,9 @@ export const validate: System<Tactics> = {
             }
           }
           const disc = s.flight.disc
-          integer(s.flight.height, 'flight.height', 0, height + (d.jumpjet ? 64 * 104 : 85))
+          // Descending from a rooftop on the highest level can temporarily
+          // retain both the 64-level roof and the 31-level map elevation.
+          integer(s.flight.height, 'flight.height', 0, height + (d.jumpjet ? (64 + 31) * 104 : 85))
           if (disc) {
             check(d.jumpjet && typeof disc.arrived === 'boolean', 'INVALID_DISC_COURSE')
             integer(disc.target, 'disc.target', 1, state.nextEntityId - 1)
@@ -611,7 +619,7 @@ export const validate: System<Tactics> = {
               record(plan) &&
               Array.isArray(plan.remaining) &&
               plan.remaining.length > 0 &&
-              plan.remaining.length < maxPlanSteps,
+              plan.remaining.length + (plan.active === null ? 0 : 1) <= maxPlanSteps,
             'INVALID_PLAN',
           )
           integer(plan.started, 'plan.started', 0, w.tick)
@@ -740,7 +748,10 @@ export const validate: System<Tactics> = {
           }
           if (enterAt !== undefined) integer(enterAt, 'entry tick', 0)
           if (step) {
-            check(enterAt !== undefined && d.group === 'infantry', 'INVALID_ENTRY')
+            check(
+              enterAt !== undefined && (d.group === 'infantry' || d.group === 'vehicle'),
+              'INVALID_ENTRY',
+            )
             integer(step.start, 'entry start', 0, enterAt - 1)
             integer(step.x, 'entry x', -1, 1)
             integer(step.y, 'entry y', -1, 1)
@@ -1150,6 +1161,7 @@ export const validate: System<Tactics> = {
               continue
           }
         }
+        if (def.movement === 'air' && airborneBalloon(rules, e)) continue
         check(!positions.has(key), 'OCCUPIED ' + key)
         if (d?.group === 'infantry' && def.movement !== 'air') {
           check(!aprons.has(key), 'OCCUPIED ' + key)

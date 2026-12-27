@@ -122,6 +122,9 @@ export function entryAction(rules: ReadRules, e: Contact, b: Contact) {
   if (
     e.lifted ||
     b.lifted ||
+    // Jumpjets use infantry and vehicle production tabs, but cannot
+    // walk into a transport, a reactor, a bunker or a grinder.
+    products[e.type]!.jumpjet ||
     !rules.units[e.type]!.speed ||
     e.id === b.id ||
     e.controlled ||

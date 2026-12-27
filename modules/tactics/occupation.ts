@@ -10,6 +10,7 @@ import type { GameWorld, Actor, Point } from './model.js'
 import { same, position, terrainSpeed, stop, CELL, distanceSquared } from './model.js'
 import {
   surface,
+  level,
   landedEmplacement,
   brokenDeck,
   groundMask,
@@ -96,6 +97,7 @@ function present(e: Actor) {
 function layout(w: GameWorld, sites: readonly Actor[]) {
   const aprons = new Set<number>(),
     depots = new Set<number>(),
+    roofs = new Map<number, { id: number; height: number }>(),
     driveways = new Map<number, number>()
   const entries: { id: number; type: string; x: number; y: number }[] = []
   const cells: number[] = []
@@ -106,8 +108,10 @@ function layout(w: GameWorld, sites: readonly Actor[]) {
     const bay = tagged(w.rules, e.type, 'depot') ? repairBay(p, d) : null
     const mine = !!d.worker && !!w.rules.strategy?.timing?.slaveMiner
     if (bay) depots.add(e.id)
+    const roof = d.roofHeight && { id: e.id, height: d.roofHeight * 104 }
     for (const at of footprint(p, d)) {
       const k = pointKey(w, at)
+      if (roof) roofs.set(k, roof)
       if (driveway(p, d, at, bay, mine)) driveways.set(k, e.id)
       else if (driveable(p, d, at)) {
         aprons.add(k)
@@ -117,7 +121,7 @@ function layout(w: GameWorld, sites: readonly Actor[]) {
     }
     entries.push({ id: e.id, type: e.type, x: p.x, y: p.y })
   }
-  return { aprons, depots, driveways, entries, cells }
+  return { aprons, depots, driveways, entries, cells, roofs }
 }
 const layouts = new WeakMap<GameWorld, ReturnType<typeof layout>>()
 function foundationLayout(w: GameWorld, roster: readonly Actor[]) {
@@ -145,6 +149,37 @@ function foundationLayout(w: GameWorld, roster: readonly Actor[]) {
   const next = layout(w, sites)
   layouts.set(w, next)
   return next
+}
+
+// Aircraft keep their height relative to their current cell. Read the
+// next obstacle in that same coordinate system, including bridges and
+// cliffs. The open factory roof is ignored only while leaving the bay.
+export function flightSurface(w: GameWorld) {
+  const { roofs } = foundationLayout(w, w.roster())
+  const floor = surface(w)
+  const { width, height, levels } = floor.map
+  const site = (p: Point) =>
+    p.x >= 0 && p.y >= 0 && p.x < width && p.y < height ? roofs.get(p.y * width + p.x) : undefined
+  const roof = (p: Point, open?: number) => {
+    const item = site(p)
+    return item && item.id !== open ? item.height : 0
+  }
+  const rise = (from: Point, to: Point) => (levels ? (level(floor, to) - level(floor, from)) * 104 : 0)
+  function clearance(from: Point, to: Point, open?: number) {
+    const ledge = rise(from, to)
+    const here = roof(from, open)
+    const ahead = roof(to, open)
+    // Start climbing before crossing a ledge. Ease down over the last
+    // half of a roof or plateau, then descend towards the lower surface.
+    return Math.max(ledge + ahead, Math.floor((here + ledge) / 2))
+  }
+  function cross(e: Actor, next: Point) {
+    const s = service(e),
+      f = s.flight!
+    f.height = Math.max(1, f.height - rise(position(e), next))
+    if (f.departing && site(next)?.id !== s.factory) delete f.departing
+  }
+  return { width, height, roof, cross, clearance }
 }
 // This table exists only for the movement phase. Ground and aircraft layers
 // are independent; the next mover sees reservations made by earlier actors.
@@ -180,23 +215,16 @@ export class Occupation {
     this.ground.add(key)
     if (this.occupiedBits) this.markOccupied(key)
   }
-  private heights?: Map<number, number>
-  // Build this only when a jumpjet needs the clearance under its course.
-  roof(x: number, y: number) {
-    const width = this.w.rules.map.width
-    if (x < 0 || x >= width || y < 0 || y >= this.w.rules.map.height) return 0
-    if (!this.heights) {
-      this.heights = new Map()
-      for (const a of this.w.roster()) {
-        const d = spec(this.w, a)
-        if (!d.roofHeight) continue
-        for (const cell of footprint(position(a), d))
-          this.heights.set(cell.y * width + cell.x, d.roofHeight * 104)
-      }
-    }
-    return this.heights.get(y * width + x) ?? 0
-  }
   readonly air = new Set<number>()
+  // Only continuous balloon flight can cross a reserved cell. Other
+  // movers still see the slot as occupied until the last aircraft leaves.
+  private overflights?: Map<number, number>
+  private putAircraft(key: number) {
+    if (this.air.has(key)) {
+      const group = (this.overflights ??= new Map())
+      group.set(key, (group.get(key) ?? 0) + 1)
+    } else this.air.add(key)
+  }
   readonly small = new Map<number, Actor[]>()
   // Ordinary attack-movers of the same owner and type have identical
   // reservation rules until somebody moves. Never share a private exit,
@@ -234,7 +262,7 @@ export class Occupation {
         d = spec(w, e)
       if (!present(e)) continue
       if (w.rules.units[e.type]!.movement === 'air') {
-        this.air.add(pointKey(w, p))
+        this.putAircraft(pointKey(w, p))
         if (landedEmplacement(w.rules, e)) this.occupy(pointKey(w, p))
         continue
       }
@@ -404,8 +432,11 @@ export class Occupation {
       prev = routeKey(width, height, p),
       key = routeKey(width, height, next)
     if (w.rules.units[e.type]!.movement === 'air') {
-      this.air.delete(prev)
-      this.air.add(key)
+      const extra = this.overflights?.get(prev) ?? 0
+      if (extra > 1) this.overflights!.set(prev, extra - 1)
+      else if (extra) this.overflights!.delete(prev)
+      else this.air.delete(prev)
+      this.putAircraft(key)
       e.parts.position = next
       return
     }

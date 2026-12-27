@@ -1,18 +1,39 @@
 import type { Command } from '../../packages/contracts/protocol.js'
 import type { System } from '../../packages/simulation/world.js'
-import { arrived, service, spec } from './base.js'
+import { arrived, service, spec, tagged } from './base.js'
 import { inside, position, stop } from './model.js'
 import type { Actor, GameWorld, Tactics } from './model.js'
 import { navigationCommands } from './navigation.js'
 import { action, operationCommands } from './operations.js'
 import { crushable } from './occupation.js'
-import { continuation, decodePlan } from './plan.js'
+import { continuation, decodePlan, planStep } from './plan.js'
 import type { PlanStep, UnitPlan } from './plan.js'
 import { owned } from './production.js'
 import { canSee } from './targeting.js'
 
 type Handler = (w: GameWorld, c: Command) => string | null
 const handlers = { ...navigationCommands, ...operationCommands }
+const needsGround = (type: string) => type === 'order:enter' || type === 'order:deploy'
+
+// A parachutist reserves a landing cell long before reaching it. Keep a
+// ground interaction as an ordinary pending plan so it cannot reserve an
+// entrance, capture a structure or deploy a weapon during the descent.
+function afterLanding(w: GameWorld, e: Actor, steps: PlanStep[]): string | null {
+  const step = steps[0]!
+  if (step.type === 'order:enter') {
+    const target = w.get(step.args.target!)
+    if (!target || !canSee(w, e.owner, target) || !action(w, e, target)) return 'CANNOT_ENTER'
+  } else {
+    const d = spec(w, e)
+    if (!d.deploy && !d.alternate && !tagged(w.rules, e.type, 'deployable')) return 'CANNOT_DEPLOY'
+  }
+  stop(e)
+  const s = service(e)
+  delete s.guard
+  s.mission = null
+  s.plan = { active: null, remaining: steps, started: w.tick }
+  return null
+}
 
 // A successful manual order replaces only this unit's unfinished plan. Clear
 // before dispatch so a transformation cannot inherit the cancelled tail.
@@ -22,6 +43,11 @@ function direct(handler: Handler): Handler {
     if (!e) return 'INVALID_ACTOR'
     const s = service(e),
       previous = s.plan
+    if ((s.droppingUntil ?? 0) > w.tick && needsGround(c.type)) {
+      const step = planStep(c.type, c.payload)
+      if (!step) return c.type === 'order:enter' ? 'CANNOT_ENTER' : 'CANNOT_DEPLOY'
+      return afterLanding(w, e, [step])
+    }
     if (previous) delete s.plan
     const guard = s.guard
     delete s.guard
@@ -74,6 +100,7 @@ function submit(w: GameWorld, c: Command) {
   }
   const s = service(e),
     old = s.plan
+  if ((s.droppingUntil ?? 0) > w.tick && needsGround(steps[0]!.type)) return afterLanding(w, e, steps)
   const error = begin(w, e, steps[0]!, steps.slice(1), c.sequence)
   if (error) {
     if (old) s.plan = old
@@ -91,6 +118,7 @@ function busy(w: GameWorld, e: Actor, plan: UnitPlan) {
     s.lift ||
     s.yielding ||
     s.disabledUntil > w.tick ||
+    (s.droppingUntil ?? 0) > w.tick ||
     s.frozenUntil > w.tick ||
     (s.buildUntil ?? 0) > w.tick ||
     (s.takeoff?.end ?? 0) > w.tick

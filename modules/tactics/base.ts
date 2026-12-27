@@ -1,4 +1,5 @@
 import { CellMask } from './cell-mask.js'
+import { routeKey } from './layers.js'
 import { stageDelay, stagePayment } from './timing.js'
 import { emptyPost, infantryPost, escapePost } from './garrison.js'
 import { parachuteHeight } from './parachute.js'
@@ -95,6 +96,13 @@ export const level = (rules: ReadRules, p: Point) =>
       : rules.map.levels?.[p.y]?.[p.x]) ?? '0',
     32,
   )
+// Adjacent interactions stay on the same side of a raised bridge. The
+// movement-specific terrain check still decides whether the base is usable.
+export function sameLayer(rules: ReadRules, from: Point, at: Point): Point {
+  return rules.map.tiles[at.y]?.[at.x] === 'j' && level(rules, at) > level(rules, from) + 1
+    ? { ...at, under: true }
+    : at
+}
 // A missile on its rail has a visible tilt and height, but does not
 // yet count as a flying contact for targeting or airburst damage.
 export function onRail(w: GameWorld, e: ReadActor) {
@@ -113,7 +121,8 @@ export function airHeight(w: GameWorld, e: Actor) {
   return s.flight?.height ?? spec(w, e).jumpjet?.height ?? timing?.flightLevel ?? 0
 }
 export const clamp = (n: number, a: number, b: number) => Math.max(a, Math.min(n, b))
-export function nearest(origin: Point, anchor: Point, d: Pick<Product, 'width' | 'height'>) {
+export function nearest(origin: Point, anchor: Point, d: Pick<Product, 'width' | 'height'>): Point {
+  if (anchor.under) return { x: anchor.x, y: anchor.y, under: true }
   return {
     x: clamp(origin.x, anchor.x, anchor.x + d.width - 1),
     y: clamp(origin.y, anchor.y, anchor.y + d.height - 1),
@@ -139,7 +148,13 @@ export function nearActor(w: GameWorld, at: Point, actor: ReadActor) {
 export function center(rules: ReadRules, e: ReadActor): Point {
   const d = rules.strategy?.products[e.type],
     p = position(e)
-  return d ? { x: p.x + Math.floor(d.width / 2), y: p.y + Math.floor(d.height / 2) } : p
+  return d
+    ? {
+        x: p.x + Math.floor(d.width / 2),
+        y: p.y + Math.floor(d.height / 2),
+        ...(p.under ? { under: true as const } : {}),
+      }
+    : p
 }
 const obstacleKeys = new WeakMap<ReadRules, ReadonlySet<number>>()
 // Partial damage cannot affect passability. Collapse and repair invalidate
@@ -201,10 +216,24 @@ export function groundSurvey(w: GameWorld, ignore = 0) {
   visitOccupied(w, ignore, false, (key) => cells.add(key))
   return cells
 }
-// A deployed aircraft reserves its ground cell as well as the air slot
-// it will need for takeoff. A parked fighter on a pad does not block ground.
+// Balloon hovercraft on a roof approach pass above a parked aircraft
+// or one another. They may still be together when the order is cancelled.
+export function airborneBalloon(rules: ReadRules, e: ReadActor) {
+  const s = e.parts.service
+  return !!(
+    s?.flight?.height &&
+    !s.parked &&
+    !s.flight.departing &&
+    rules.strategy?.products[e.type]?.jumpjet?.balloon
+  )
+}
+// Landed transports and deployed gunships reserve the ground cell as
+// well as the air slot needed to take off. Aircraft inside a factory or
+// on a pad share the building's foundation instead.
 export function landedEmplacement(rules: ReadRules, e: ReadActor) {
   const s = e.parts.service
+  if (s?.parked && !s.flight?.departing && !s.takeoff && tagged(rules, e.type, 'transport'))
+    return !!rules.strategy?.products[e.type]?.jumpjet
   return (
     !!(s?.deployed || (s?.deployment?.reverse && s.parked)) && tagged(rules, e.type, 'deploy-to-land')
   )
@@ -229,7 +258,7 @@ export function visitOccupied(
     if (e.parts.service?.lift || e.parts.service?.mineRestUntil !== undefined) continue
     if ((w.rules.units[e.type]!.movement === 'air') !== air && (air || !landedEmplacement(w.rules, e)))
       continue
-    if (!d || d.width * d.height === 1) add(origin, e.id)
+    if (!d || d.width * d.height === 1) add(routeKey(width, w.rules.map.height, position(e)), e.id)
     else
       for (let y = 0; y < d.height; y++)
         for (let x = 0; x < d.width; x++) add(origin + y * width + x, e.id)
@@ -287,9 +316,11 @@ export function findExit(
 ) {
   const movement = w.rules.units[type]!.movement
   const cells = occupiedCells(w, ignore, movement === 'air')
+  const floor = surface(w)
+  const { width, height } = floor.map
   const miner = tagged(w.rules, type, 'miner') && !tagged(w.rules, type, 'worker')
   const nearby = miner ? (search ?? DepositSearch.forPhase(w)).nearest(at, cells, 64) : []
-  const access = nearby.length ? connectedTo(surface(w), movement, nearby, cells) : null
+  const access = nearby.length ? connectedTo(floor, movement, nearby, cells) : null
   let fallback: Point | null = null
   for (let r = 1; r <= max; r++) {
     const points = [...ring(at, box.width, box.height, r)].sort(
@@ -297,8 +328,9 @@ export function findExit(
         distanceSquared(a, { x: at.x + Math.floor(box.width / 2), y: at.y + box.height }) -
         distanceSquared(b, { x: at.x + Math.floor(box.width / 2), y: at.y + box.height }),
     )
-    for (const p of points) {
-      if (!terrainSpeed(surface(w), movement, p) || cells.has(pointKey(w, p))) continue
+    for (const candidate of points) {
+      const p = movement === 'air' ? candidate : sameLayer(floor, at, candidate)
+      if (!terrainSpeed(floor, movement, p) || cells.has(routeKey(width, height, p))) continue
       if (!access || access(p)) return p
       fallback ??= p
     }
@@ -763,9 +795,15 @@ export function emitUnit(w: GameWorld, owner: number, type: string, p: Point) {
   w.emit('unit:spawned', { entity: e.id, unit: type, owner, ...p })
   return e
 }
-export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
+export function disembark(
+  w: GameWorld,
+  e: Actor,
+  keepBlocked = true,
+  door?: { cell: Point; slot: number; clear?: Point },
+) {
   const remaining: Passenger[] = []
-  const crew = service(e).passengers
+  const aboard = service(e).passengers
+  const crew = door ? aboard.slice(0, 1) : aboard
   const post = infantryPost(w.rules, e.type)
   const movement = crew[0] && w.rules.units[crew[0].type]!.movement
   // Only ground infantry in the same garrison share an exit. Transports
@@ -783,15 +821,17 @@ export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
     )
   ) {
     const taken = occupiedCells(w),
-      floor = surface(w)
-    evacuation = escapePost(
-      position(e),
-      spec(w, e),
-      (p) => !!terrainSpeed(floor, movement, p) && !taken.has(pointKey(w, p)),
-    )
+      floor = surface(w),
+      at = position(e),
+      origin = level(floor, at)
+    evacuation = escapePost(at, spec(w, e), (candidate) => {
+      const p = sameLayer(floor, at, candidate)
+      if (!terrainSpeed(floor, movement, p) || Math.abs(level(floor, p) - origin) > 1) return
+      return taken.has(routeKey(floor.map.width, floor.map.height, p)) ? undefined : p
+    })
   }
   for (const passenger of crew) {
-    const place = evacuation?.places.shift()
+    const place = door ?? evacuation?.places.shift()
     let exit = place?.cell ?? findExit(w, position(e), passenger.type, spec(w, e))
     // The wreck will leave the map before movement resumes. Its cell
     // can be the only dry exit, e.g. on a one-tile island.
@@ -800,7 +840,9 @@ export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
         movement = w.rules.units[passenger.type]!.movement
       if (
         terrainSpeed(surface(w), movement, at) &&
-        !occupiedCells(w, e.id, movement === 'air').has(pointKey(w, at))
+        !occupiedCells(w, e.id, movement === 'air').has(
+          routeKey(w.rules.map.width, w.rules.map.height, at),
+        )
       )
         exit = at
     }
@@ -809,14 +851,22 @@ export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
       continue
     }
     const soldier = emitUnit(w, passenger.owner, passenger.type, exit)
-    if (place && evacuation) {
+    if (door) {
+      const s = service(soldier)
+      s.facing = facing(position(e), exit)
+      if (s.hull !== undefined) s.hull = s.facing * 32
+      if (door.clear && !s.mission && !passenger.resume)
+        soldier.parts.order = { kind: 'move', destination: door.clear }
+    }
+    if (place && place.slot && (door || evacuation)) {
       const s = service(soldier),
-        { mouth } = evacuation
+        mouth = evacuation?.mouth ?? position(e),
+        start = door ? 64 : 256
       s.facing = facing(mouth, exit)
       s.subcell = place.slot
       s.walk = {
-        x: (mouth.x - exit.x) * 256,
-        y: (mouth.y - exit.y) * 256,
+        x: (mouth.x - exit.x) * start,
+        y: (mouth.y - exit.y) * start,
         slot: place.slot,
         shift: true,
         wait: false,
@@ -853,7 +903,7 @@ export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
     if (passenger.resume && keepBlocked)
       service(soldier).plan = { active: null, remaining: [passenger.resume], started: w.tick }
   }
-  service(e).passengers = remaining
+  service(e).passengers = door ? aboard.slice(1) : remaining
   if (!remaining.length && post) emptyPost(w, e)
   if (!remaining.length && service(e).bunker) {
     delete service(e).bunker
@@ -871,7 +921,14 @@ export function disembark(w: GameWorld, e: Actor, keepBlocked = true) {
   }
 }
 export function arrived(w: GameWorld, e: ReadActor, target: ReadActor) {
-  return distanceSquared(position(e), nearActor(w, position(e), target)) <= 2 * CELL * CELL
+  return inReach(w, e, position(e), target)
+}
+export function inReach(w: GameWorld, e: ReadActor, at: Point, target: ReadActor) {
+  const edge = nearActor(w, at, target)
+  if (distanceSquared(at, edge) > 2 * CELL * CELL) return false
+  if (!w.rules.map.levels || w.rules.units[e.type]!.movement === 'air') return true
+  const floor = surface(w)
+  return Math.abs(level(floor, at) - level(floor, edge)) <= 1
 }
 
 export function repairCost(

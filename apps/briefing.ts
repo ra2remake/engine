@@ -28,6 +28,7 @@ export function briefing(rules: ReadRules) {
     refund: strategy?.refund ?? 50,
     bridgeStrength: strategy?.bridgeStrength ?? 0,
     bridges: match?.bridges ?? empty,
+    ...(match?.underDeck ? { underDeck: match.underDeck } : {}),
     repairHuts: spawns
       .filter((s) => !s.owner && units[s.type]!.tags.includes('repairhut'))
       .map(({ type, x, y }) => ({ type, x, y, group: nearestBridge(rules, { x, y }) })),
@@ -63,7 +64,13 @@ export function knownPassable(
   const cell = at.y * rules.map.width + at.x
   const base = broken.has(cell) && rules.map.match?.underDeck?.[cell]
   if (base) return !!rules.terrain[base[0]!]?.[movement]
-  if (!terrainSpeed(rules, movement, at)) return false
+  if (
+    !terrainSpeed(rules, movement, at) &&
+    (at.under ||
+      !rules.map.match?.underDeck?.[cell] ||
+      !terrainSpeed(rules, movement, { ...at, under: true }))
+  )
+    return false
   if (movement === 'air') return true
   const { width, match } = rules.map
   const k = at.y * width + at.x

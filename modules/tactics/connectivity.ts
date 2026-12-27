@@ -48,6 +48,7 @@ function terrainIndex(
     }
   for (const [key, value] of lower) {
     const k = plane + (Math.floor(key / width) + 1) * stride + (key % width) + 1
+    alt[k - plane] = parseInt(levels![Math.floor(key / width)]![key % width]!, 32)
     cells[k] = -1
     alt[k] = parseInt(value[1]!, 32)
   }
@@ -77,7 +78,8 @@ function labelRegions(map: ReturnType<typeof terrainIndex>, blocked?: ReadonlySe
       if (base) cell -= width * height
       const k = base + (Math.floor(cell / width) + 1) * stride + (cell % width) + 1
       zone[k] = 0
-      if (dual) alt![k] = 0
+      // Blocking the road must leave the independent sea lane beneath it.
+      if (dual && (base || !cells[k + plane])) alt![k] = 0
     }
   const queue = new Int32Array(size)
   let id = 0

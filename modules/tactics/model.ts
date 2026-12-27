@@ -203,12 +203,11 @@ export function terrainSpeed(rules: ReadRules, movement: string, p: Point) {
     if (
       !base ||
       rules.map.tiles[p.y]![p.x] !== 'j' ||
-      !rules.terrain[base[0]!]?.foot ||
       movement === 'air' ||
       parseInt(rules.map.levels?.[p.y]?.[p.x] ?? '0', 32) - parseInt(base[1]!, 32) < 3
     )
       return 0
-    return rules.terrain[base[0]!]![movement] ?? 0
+    return rules.terrain[base[0]!]?.[movement] ?? 0
   }
   return rules.terrain[rules.map.tiles[p.y]![p.x]!]![movement] ?? 0
 }
@@ -217,7 +216,7 @@ export function spawnUnit(w: GameWorld, s: Spawn): Actor {
   const u = w.rules.units[s.type]!
   const delay = w.rules.strategy?.products[s.type]?.camouflageDelay
   const actor = w.spawn(s.type, s.owner, {
-    position: { x: s.x, y: s.y },
+    position: { x: s.x, y: s.y, ...(s.under ? { under: true as const } : {}) },
     health: { hp: s.health === undefined ? u.hp : Math.max(1, Math.floor((s.health * u.hp) / 256)) },
     ...(w.rules.strategy
       ? {
@@ -279,6 +278,17 @@ export function haltForAttack(e: Actor) {
   stop(e)
   if (service && pivot !== undefined) service.bow = pivot
 }
+// Preserve the sub-cell position when switching from continuous roof
+// flight to a normal route. The first stride blends it into the new path.
+export function leaveRoof(e: Actor) {
+  const f = e.parts.service?.flight
+  if (!f?.disc) return
+  const p = position(e),
+    x = f.disc.x - p.x * 256,
+    y = f.disc.y - p.y * 256
+  if (x || y) f.origin = { x, y }
+  delete f.disc
+}
 export function stop(e: Actor) {
   if (e.parts.service) {
     const s = e.parts.service
@@ -296,7 +306,7 @@ export function stop(e: Actor) {
     delete s.hoverThrottle
     if (s.flight) {
       delete s.flight.steering
-      delete s.flight.disc
+      leaveRoof(e)
     }
     if (s.structuralBeam) delete s.structuralBeam
     if (s.prismHelpers) delete s.prismHelpers

@@ -59,7 +59,7 @@ export function postOpen(rules: ReadRules, hp: number, maxHp: number) {
 export function escapePost(
   at: Point,
   box: { width: number; height: number },
-  clear: (p: Point) => boolean,
+  exit: (p: Point) => Point | undefined,
 ) {
   const east = at.x + box.width,
     south = at.y + box.height,
@@ -70,7 +70,11 @@ export function escapePost(
   for (let x = east - 1; x >= west; x--) edge.push({ x, y: south })
   for (let x = at.x; x < east; x++) edge.push({ x, y: north })
   for (let y = north; y < south; y++) edge.push({ x: west, y })
-  const mouth = edge.find(clear)
+  let mouth: Point | undefined
+  for (const candidate of edge) {
+    mouth = exit(candidate)
+    if (mouth) break
+  }
   if (!mouth) return
   const dx = mouth.x === east ? 1 : mouth.x === west ? -1 : 0
   const dy = mouth.y === south ? 1 : mouth.y === north ? -1 : 0
@@ -86,8 +90,8 @@ export function escapePost(
     [-1, -1],
   ] as const) {
     if (x * dx + y * dy < 0) continue
-    const p = { x: mouth.x + x, y: mouth.y + y }
-    if (clear(p)) destinations.push(p)
+    const p = exit({ x: mouth.x + x, y: mouth.y + y })
+    if (p) destinations.push(p)
   }
   const slots = [4, 2, 3]
   return {

@@ -1,7 +1,8 @@
 import type { GameWorld, Actor, Point } from './model.js'
 import { nearestBridge } from './interaction.js'
 import { position, stop, terrainSpeed } from './model.js'
-import { surface, invalidateSurface, landedEmplacement, pointKey, service } from './base.js'
+import { surface, invalidateSurface, landedEmplacement, level, pointKey, service, spec } from './base.js'
+import { flightState } from './flight.js'
 import { fatalImpact } from './displacement.js'
 import { check, integer } from '../../packages/contracts/data.js'
 
@@ -82,6 +83,19 @@ export function damageDeck(w: GameWorld, at: Point, damage: number, source: numb
   collapse(w, new Set(part.keys), source)
 }
 
+// A bridge can disappear or return underneath a hovering aircraft.
+// Rebase its clearance so the absolute altitude doesn't jump four levels.
+function rebaseAircraft(w: GameWorld, e: Actor, repair: boolean) {
+  const p = position(e),
+    s = service(e),
+    jet = spec(w, e).jumpjet
+  if (!jet || s.parked || !w.rules.map.match!.underDeck?.[pointKey(w, p)]) return
+  const rise = (level(w.rules, p) - level(w.rules, { ...p, under: true })) * 104
+  if (!rise) return
+  const f = flightState(s, jet)
+  f.height = Math.max(1, f.height + (repair ? -rise : rise))
+}
+
 function collapse(w: GameWorld, broken: Set<number>, source: number) {
   invalidateSurface(w)
   const width = w.rules.map.width
@@ -102,21 +116,20 @@ function collapse(w: GameWorld, broken: Set<number>, source: number) {
     const order = unit.parts.order
     if (order.kind === 'bombard' && broken.has(pointKey(w, order.destination))) stop(unit)
     const def = w.rules.units[unit.type]!
-    if (
-      (def.movement === 'air' && !landedEmplacement(w.rules, unit)) ||
-      service(unit).lift ||
-      !broken.has(pointKey(w, position(unit)))
-    )
+    if (service(unit).lift || !broken.has(pointKey(w, position(unit)))) continue
+    if (def.movement === 'air' && !landedEmplacement(w.rules, unit)) {
+      rebaseAircraft(w, unit, false)
       continue
+    }
     if (position(unit).under) {
       delete unit.parts.position.under
       continue
     }
     fatalImpact(w, unit, source)
   }
-  resetPaths(w)
+  resetPaths(w, broken, false)
 }
-function resetPaths(w: GameWorld) {
+function resetPaths(w: GameWorld, changed: ReadonlySet<number>, repair: boolean) {
   const rules = surface(w)
   for (const e of w.entities()) {
     const move = w.rules.units[e.type]!.movement
@@ -129,7 +142,16 @@ function resetPaths(w: GameWorld) {
     }
     const invalid = (p: Point) =>
       !!w.rules.map.match!.bridges[pointKey(w, p)] && !terrainSpeed(rules, move, p)
-    if (o.kind === 'move' && invalid(o.destination)) stop(e)
+    if (o.kind === 'move') {
+      // Keep a ship heading for the same water cell while its map key
+      // changes from the lower plane to an exposed cell or back again.
+      const dest = o.destination
+      if (changed.has(pointKey(w, dest))) {
+        if (repair && terrainSpeed(rules, move, { ...dest, under: true })) dest.under = true
+        else if (!repair && dest.under) delete dest.under
+      }
+      if (invalid(dest)) stop(e)
+    }
     if (s.halt && invalid(s.halt.to)) delete s.halt
     if (e.parts.motor.next && invalid(e.parts.motor.next)) {
       e.parts.motor.next = null
@@ -173,18 +195,23 @@ export function restoreDeck(w: GameWorld, hut: Actor, owner: number) {
   const group = nearbyBridge(w, hut)
   if (group === undefined) return
   const damage = w.globals.economy!.bridgeDamage
-  for (const k of Object.keys(damage).map(Number))
-    if (w.rules.map.match!.bridges[k]?.group === group) delete damage[k]
+  // Only a missing section exposes the ground below it. Actors on
+  // intact or merely damaged sections must stay on their own plane.
+  const replaced = new Set<number>()
+  for (const k of Object.keys(damage).map(Number)) {
+    if (w.rules.map.match!.bridges[k]?.group !== group) continue
+    if (damage[k] === w.rules.strategy!.bridgeStrength) replaced.add(k)
+    delete damage[k]
+  }
   invalidateSurface(w)
   for (const e of w.entities()) {
     const p = position(e),
       k = pointKey(w, p)
-    if (
-      w.rules.map.match!.bridges[k]?.group === group &&
-      terrainSpeed(w.rules, w.rules.units[e.type]!.movement, { ...p, under: true })
-    )
+    if (!replaced.has(k) || service(e).lift) continue
+    if (w.rules.units[e.type]!.movement === 'air') rebaseAircraft(w, e, true)
+    else if (terrainSpeed(w.rules, w.rules.units[e.type]!.movement, { ...p, under: true }))
       e.parts.position.under = true
   }
-  resetPaths(w)
+  resetPaths(w, replaced, true)
   w.emit('bridge:repaired', { owner, entity: hut.id, ...position(hut) })
 }

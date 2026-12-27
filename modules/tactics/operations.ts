@@ -10,6 +10,7 @@ import { careProvider } from './strategy.js'
 import { disguise } from './disguise.js'
 import { onRamp, leaveDepot } from './factory.js'
 import { changeDeployment } from './flight.js'
+import { unloadPassenger } from './transport.js'
 import { allocatePads, freePad, pads } from './airfields.js'
 import { crushable } from './occupation.js'
 import { repairBay } from './foundation.js'
@@ -20,10 +21,9 @@ import { statuses } from './effects.js'
 import type { Command } from '../../packages/contracts/protocol.js'
 import type { System } from '../../packages/simulation/world.js'
 import type { GameWorld, Actor, Tactics } from './model.js'
-import { facing, stop, same, position, terrainSpeed, CELL, distanceSquared } from './model.js'
+import { facing, stop, same, position, terrainSpeed, CELL, DIAGONAL, distanceSquared } from './model.js'
 import {
   surface,
-  disembark,
   arrived,
   building,
   center,
@@ -142,7 +142,7 @@ function useKit(w: GameWorld, e: Actor, b: Actor, immediate = false) {
     effect(w, 'weapon:fired', shot)
   }
 }
-// Mission 7 has a single door for each absorber. Keep the reservation on
+// Mission 7 has a single door for each absorber or transport. Keep the reservation on
 // the visitor so stopping, dying or changing destination frees the door.
 function firstVisitor(w: GameWorld, b: Actor, ignore?: number) {
   let ready: Actor | undefined,
@@ -227,7 +227,10 @@ function order(w: GameWorld, c: Command) {
     if (
       w.rules.strategy!.timing &&
       (kind === 'grind' ||
-        (kind === 'load' && (tagged(w.rules, b.type, 'bio') || tagged(w.rules, b.type, 'unit-absorb'))))
+        (kind === 'load' &&
+          (tagged(w.rules, b.type, 'bio') ||
+            tagged(w.rules, b.type, 'unit-absorb') ||
+            tagged(w.rules, b.type, 'transport'))))
     ) {
       const prior = firstVisitor(w, b, e.id)
       if (prior) s.mission.waitingFor = prior
@@ -439,15 +442,9 @@ function assignments(w: GameWorld, e: Actor, traffic: ApproachTraffic) {
     m = s.mission
   if (s.yielding || !m || m.kind === 'exit' || m.kind === 'gather' || m.kind === 'advance') return
   if (m.kind === 'unload') {
-    if (e.parts.order.kind !== 'idle' || s.takeoff || s.flight) return
-    // Map-spawned aircraft can start aloft without a movement record.
-    if (!s.parked) {
-      s.flight = { height: spec(w, e).jumpjet!.height, speed: 0, launch: 1 }
-      return
-    }
-    s.mission = null
-    traffic.invalidate()
-    disembark(w, e)
+    const before = s.passengers.length
+    unloadPassenger(w, e)
+    if (s.passengers.length !== before) traffic.invalidate()
     return
   }
   let b = w.get(m.target)
@@ -469,6 +466,19 @@ function assignments(w: GameWorld, e: Actor, traffic: ApproachTraffic) {
   ) {
     stop(e)
     s.mission = null
+    return
+  }
+  // Wait outside a time-frozen transport or building. The target and
+  // available seats are checked again when the final stride can start.
+  if (
+    (m.kind === 'enter' || m.kind === 'service' || m.kind === 'rearm') &&
+    (service(b).frozenUntil > w.tick || (m.kind === 'enter' && s.disabledUntil > w.tick))
+  ) {
+    if (m.kind === 'enter') {
+      delete m.step
+      delete m.enterAt
+      if (e.parts.order.kind === 'move') stop(e)
+    }
     return
   }
   if (m.kind === 'kit') return useKit(w, e, b)
@@ -537,10 +547,30 @@ function assignments(w: GameWorld, e: Actor, traffic: ApproachTraffic) {
     return
   }
   if (m.kind === 'enter') {
+    const transport = arrival === 'load' && tagged(w.rules, b.type, 'transport')
+    if (transport) {
+      const host = service(b)
+      const jet = spec(w, b).jumpjet
+      if (
+        b.parts.order.kind === 'move' ||
+        b.parts.motor.next ||
+        host.mission?.kind === 'unload' ||
+        (jet && (!host.parked || host.flight || host.takeoff))
+      ) {
+        // A waiting passenger cannot pull a moving helicopter out of
+        // the air. Start the final walk only after physical touchdown.
+        if (jet && !host.flight && !host.parked && !host.takeoff && b.parts.order.kind === 'idle')
+          host.flight = { height: jet.height, speed: 0, launch: 1 }
+        delete m.enterAt
+        delete m.step
+        if (e.parts.order.kind === 'move') stop(e)
+        return
+      }
+    }
     if (
       w.rules.strategy!.timing &&
-      building(spec(w, b)) &&
-      spec(w, e).group === 'infantry' &&
+      (building(spec(w, b)) || transport) &&
+      (spec(w, e).group === 'infantry' || (transport && spec(w, e).group === 'vehicle')) &&
       (arrival === 'load' ||
         arrival === 'grind' ||
         arrival === 'capture' ||
@@ -556,25 +586,24 @@ function assignments(w: GameWorld, e: Actor, traffic: ApproachTraffic) {
           navigate(e, e.parts.motor.next)
           return
         }
-        // Reaching a neighbouring tile starts the last walk into the
-        // foundation. Defer the effect and keep the visitor targetable.
+        // Keep the visitor targetable for the last stride into a
+        // building or the drive up a transport's ramp.
         stop(e)
         const to = center(w.rules, b)
         s.facing = facing(position(e), to)
         m.step = { start: w.tick, x: Math.sign(to.x - position(e).x), y: Math.sign(to.y - position(e).y) }
         const veteran = trained(w.rules, e, 'faster') ? w.rules.strategy!.veteranSpeed : 100
-        m.enterAt =
-          w.tick +
-          entryDuration(position(e), to, (w.rules.units[e.type]!.speed * s.speedBoost * veteran) / 10000)
+        const speed = (w.rules.units[e.type]!.speed * s.speedBoost * veteran) / 10000
+        if (spec(w, e).group === 'vehicle') {
+          if (s.hull !== undefined) s.hull = s.facing * 32
+          m.enterAt = w.tick + Math.ceil((m.step.x && m.step.y ? DIAGONAL : CELL) / Math.max(1, speed))
+        } else m.enterAt = w.tick + entryDuration(position(e), to, speed)
       }
       if (w.tick < m.enterAt) return
     }
     // Re-clicking after stop or switching vehicles must not bypass the
     // weapon's reload. Stay beside the patient even if it moved meanwhile.
-    if (
-      arrival === 'repair-vehicle' &&
-      (e.parts.weapon.readyAt > w.tick || s.disabledUntil > w.tick || s.frozenUntil > w.tick)
-    ) {
+    if (arrival === 'repair-vehicle' && e.parts.weapon.readyAt > w.tick) {
       if (e.parts.order.kind === 'move') stop(e)
       return
     }

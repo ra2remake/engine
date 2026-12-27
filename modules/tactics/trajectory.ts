@@ -204,15 +204,23 @@ export function airbornePosition(e: ReadActor, w?: GameWorld) {
     e.parts.service?.flight?.fighter ??
     e.parts.service?.flight?.disc
   if (course) return { x: course.x, y: course.y, z: e.parts.service!.flight!.height }
-  const {
-    position: p,
-    motor: { next, credit },
-  } = e.parts
+  // haltForAttack releases the route reservation, but keeps the flown
+  // fraction of the stride until a new course takes over.
+  const { position: p, motor, service } = e.parts
+  const next = service?.halt?.to ?? motor.next
+  const credit = service?.halt?.credit ?? motor.credit
   const scale = next && next.x !== p.x && next.y !== p.y ? 36204 : 25600
   const distance = Math.trunc((credit * 256) / scale)
+  const offset = e.parts.service?.flight?.origin
   return {
-    x: p.x * 256 + (next ? next.x - p.x : 0) * distance,
-    y: p.y * 256 + (next ? next.y - p.y : 0) * distance,
+    x:
+      p.x * 256 +
+      (next ? next.x - p.x : 0) * distance +
+      (offset ? Math.round((offset.x * (256 - distance)) / 256) : 0),
+    y:
+      p.y * 256 +
+      (next ? next.y - p.y : 0) * distance +
+      (offset ? Math.round((offset.y * (256 - distance)) / 256) : 0),
     z: e.parts.service?.flight?.height ?? 0,
   }
 }

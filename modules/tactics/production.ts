@@ -1,6 +1,7 @@
 import { copyExperience } from './veterancy.js'
 import { startsVeteran } from './strategy.js'
 import { changeDeployment } from './flight.js'
+import { unloadPassenger } from './transport.js'
 import { survivors } from './crew.js'
 import { acceptsRally, unitLane } from './foundation.js'
 import { DepositSearch } from './deposits.js'
@@ -341,17 +342,8 @@ function unitCommand(w: GameWorld, c: Command) {
   }
   if (c.type === 'order:unload') {
     if (!s.passengers.length) return 'EMPTY'
-    // Reaching the destination cell can precede touchdown by several ticks.
-    if (
-      w.rules.strategy!.timing &&
-      d.jumpjet &&
-      !d.jumpjet.balloon &&
-      (!s.parked || s.flight || s.takeoff || e.parts.order.kind === 'move')
-    ) {
-      if (e.parts.order.kind !== 'move') stop(e)
-      s.mission = { kind: 'unload', target: null }
-      return null
-    }
+    if (w.rules.strategy!.timing && tagged(w.rules, e.type, 'transport') && !building(d))
+      return unloadPassenger(w, e, true)
     disembark(w, e)
     return s.passengers.length ? 'EXIT_BLOCKED' : null
   }

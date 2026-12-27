@@ -75,6 +75,8 @@ import {
   footprint,
   intactObstacle,
   pointKey,
+  level,
+  surface,
   building,
   center,
   gridFor,
@@ -252,13 +254,17 @@ function fire(
     origin = s.bunker ? bunkerOrigin(w, e) : (moving ?? (step ? standingPoint(p, step) : p)),
     aim = target ? (interceptor ? center(w.rules, target) : nearActor(w, p, target)) : (fixed ?? p),
     drop = choice.meta.vertical ? airbornePosition(e) : undefined,
+    roof = drop && target && building(spec(w, target)) ? spec(w, target) : undefined,
+    // Measure to the whole facade. A bomber can pause here to climb
+    // between two cell centres. Shots still store an integer cell.
+    edge = drop && target && roof ? nearActor(w, { x: drop.x / 256, y: drop.y / 256 }, target) : aim,
     pass = s.wing?.course,
     launchPoint = drop ?? pass ?? interceptor,
     dist =
       rider && mount
         ? mount.distance!
         : launchPoint
-          ? ((launchPoint.x - aim.x * 256) ** 2 + (launchPoint.y - aim.y * 256) ** 2) * 10000
+          ? ((launchPoint.x - edge.x * 256) ** 2 + (launchPoint.y - edge.y * 256) ** 2) * 10000
           : target && choice.air
             ? targetDistanceSquared(w, origin, target, aim)
             : moving
@@ -631,9 +637,23 @@ function fire(
     )
       ? candidatePath
       : undefined
+  // The muzzle follows thrust, not the last cell boundary crossed.
+  // A large building has one fuse volume around its centre, not a
+  // separate one around every corner cell.
   const bomb =
     drop && meta.vertical
-      ? verticalBomb(drop, aim, s.flightHeading ?? s.facing, d.muzzle, meta.vertical)
+      ? verticalBomb(
+          drop,
+          roof && target
+            ? {
+                x: position(target).x + (roof.width - 1) / 2,
+                y: position(target).y + (roof.height - 1) / 2,
+              }
+            : aim,
+          s.flight?.disc ? direction(s.flight.disc) / 8192 : (s.flightHeading ?? s.facing),
+          d.muzzle,
+          meta.vertical,
+        )
       : undefined
   const altitude = air && target ? airHeight(w, target) : (targetHeight ?? 0)
   // The jump itself follows the exact standing points. A weapon
@@ -930,6 +950,8 @@ function pulse(w: GameWorld, shot: Shell, area: () => Vicinity) {
   const rescue = target && allied(w.rules, shot.owner, target.owner)
   const aim = target ? nearActor(w, wave.from, target) : shot
   const age = wave.age++
+  const floor = surface(w)
+  const depth = level(floor, wave.from)
   if (age === sonicArrival(wave.from, aim))
     effect(
       w,
@@ -937,6 +959,7 @@ function pulse(w: GameWorld, shot: Shell, area: () => Vicinity) {
       {
         x: aim.x,
         y: aim.y,
+        ...(aim.under ? { under: true } : {}),
         weapon: shot.weapon,
         source: shot.source,
         air: false,
@@ -951,6 +974,8 @@ function pulse(w: GameWorld, shot: Shell, area: () => Vicinity) {
         !w.get(victim.id) ||
         victim.id === shot.source ||
         airborne(w, victim) ||
+        // The dolphin's wave follows the water through a bridge.
+        (floor.map.levels && Math.abs(level(floor, position(victim)) - depth) > 1) ||
         distanceSquared(nearActor(w, cell, victim), cell)
       )
         continue
@@ -1076,12 +1101,18 @@ function impact(
   }
   const mapKey = aim.x + aim.y * w.rules.map.width
   const obstacle = w.rules.map.match!.obstacles[mapKey]
+  // Record the detonation plane before damage can collapse the deck and
+  // expose its base. A non-homing round keeps the plane it was aimed at.
+  const lower = target ? position(target).under : shot.under
+  const impactLevel =
+    !shot.air && w.rules.map.match!.underDeck?.[mapKey]
+      ? level(surface(w), { x: aim.x, y: aim.y, ...(lower ? { under: true } : {}) })
+      : undefined
   const onDeck =
     !shot.air &&
     w.rules.map.match!.bridges[mapKey] &&
     weapon.mode === 'damage' &&
-    !shot.under &&
-    !target?.parts.position.under &&
+    !lower &&
     area()
       .ordered(aim, 0)
       .some(
@@ -1099,8 +1130,7 @@ function impact(
     (meta.breach || (obstacle && weapon.mode === 'damage' && tagged(w.rules, obstacle, 'tree')))
   ) {
     const amount = Math.floor((weapon.damage * (shot.multiplier ?? 100)) / 100)
-    if (meta.breach && !onDeck && !shot.under && !target?.parts.position.under)
-      damageDeck(w, aim, amount, shot.source)
+    if (meta.breach && !onDeck && !lower) damageDeck(w, aim, amount, shot.source)
     damageObstacle(w, aim, amount, shot.source)
   }
   if (!weapon.radius && shot.intended && !direct) return
@@ -1152,7 +1182,7 @@ function impact(
     if (!blast && squared > weapon.radius ** 2) continue
     // At zero scatter a 40-point flak round still deals 58 to none
     // armour. Apply the minimum one lepton before the 150% multiplier.
-    const distance =
+    let distance =
       meta.flakScatter && blast
         ? Math.max(100, airDistance(w, victim, blast))
         : shot.pursuit?.level && blast
@@ -1162,6 +1192,11 @@ function impact(
             : blast && (squared || !building(spec(w, victim)))
               ? blastDistance(nearest, blast, service(victim).hover?.height)
               : Math.floor(Math.sqrt(squared))
+    if (!shot.air && (impactLevel !== undefined || nearest.under)) {
+      const terrain = surface(w)
+      const dz = level(terrain, nearest) - (impactLevel ?? level(terrain, aim))
+      if (dz) distance = Math.floor(Math.hypot(distance, dz * 10400))
+    }
     if (distance > weapon.radius) continue
     const def = w.rules.units[victim.type]!
     if (def.tags.includes('wall') && !w.rules.strategy!.weapons[shot.weapon]!.breach) continue

@@ -1,6 +1,6 @@
 import type { Point, ReadRules } from './model.js'
 
-// Route keys reserve the second plane for land below a raised deck.
+// Route keys reserve the second plane for land or water below a raised deck.
 // Ordinary map features (ore, fog, bridge damage) retain a single XY index.
 export function routeKey(width: number, height: number, p: Point) {
   return p.x + (p.y + (p.under ? height : 0)) * width
@@ -24,7 +24,7 @@ export function passages(
     const k = Number(key),
       x = k % width,
       y = Math.floor(k / width)
-    if (tiles[y]?.[x] !== 'j' || !terrain[value[0]!]?.[movement] || !terrain[value[0]!]?.foot) continue
+    if (tiles[y]?.[x] !== 'j' || !terrain[value[0]!]?.[movement]) continue
     if (parseInt(levels[y]![x]!, 32) - parseInt(value[1]!, 32) >= 3) result.set(k, value)
   }
   return result
