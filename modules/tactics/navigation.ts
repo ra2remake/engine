@@ -585,6 +585,7 @@ function route(
   to: Point,
   range: number,
   occupation: Occupation,
+  keepMinerLane: boolean,
   accepts?: (p: Point) => boolean,
 ) {
   const s = service(e),
@@ -639,6 +640,33 @@ function route(
         (free(corner({ x, y: p.y }), true) && free(corner({ x: p.x, y }), true)))
     )
       return target
+    // Two approaching miners can both detour into the same parallel
+    // lane, swap directions and do it again. While the first truck is
+    // turning or driving out, keep the second truck on its original leg.
+    // Only wait for a lower ID, never for an idle miner or a failed path.
+    if (
+      keepMinerLane &&
+      !current &&
+      s.mission?.kind === 'gather' &&
+      !s.yielding &&
+      spec(w, e).group === 'vehicle' &&
+      occupation.small.get(next)?.some((other) => {
+        if (other.owner !== e.owner || other.id >= e.id || other.parts.order.kind !== 'move') return false
+        const peer = service(other)
+        return (
+          peer.mission?.kind === 'gather' &&
+          peer.route.length > 0 &&
+          !peer.sleeping &&
+          !peer.yielding &&
+          peer.disabledUntil <= w.tick &&
+          peer.frozenUntil <= w.tick &&
+          spec(w, other).group === 'vehicle'
+        )
+      })
+    ) {
+      s.retryAt = w.tick + 4
+      return null
+    }
     s.route = []
     if (occupation.yieldTo(e, next)) {
       s.retryAt = w.tick + 16
@@ -744,9 +772,18 @@ export const navigationCommands = {
 }
 export const navigation: System<Tactics> = {
   id: 'grid:move',
-  version: 'battle-9',
+  version: 'battle-10',
   after: ['strategy:orders'],
-  update(w) {
+  update: resolveNavigation(true),
+}
+export const legacyNavigation: System<Tactics> = {
+  ...navigation,
+  version: 'battle-9',
+  update: resolveNavigation(false),
+}
+
+function resolveNavigation(keepMinerLane: boolean) {
+  return (w: GameWorld) => {
     moves.delete(w)
     let occupation: Occupation | undefined
     let sky: ReturnType<typeof flightSurface> | undefined
@@ -1012,7 +1049,7 @@ export const navigation: System<Tactics> = {
         jump(w, occupation, e, end.at, end.range, occupation.obstacles(e))
         continue
       }
-      const next = route(w, e, end.at, end.range, occupation, end.accepts)
+      const next = route(w, e, end.at, end.range, occupation, keepMinerLane, end.accepts)
       if (e.parts.order.kind !== 'move' || !unit.tags.includes('opportunity'))
         e.parts.weapon.fireAt = null
       if (next && !occupation.claim(e, routeKey(w.rules.map.width, w.rules.map.height, next))) {
@@ -1296,5 +1333,5 @@ export const navigation: System<Tactics> = {
       }
     }
     if (w.rules.strategy?.timing) collectSupplies(w)
-  },
+  }
 }

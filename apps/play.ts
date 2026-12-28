@@ -65,16 +65,21 @@ function sameRow(a: ObservedRow, b: Row) {
 export function scenario(packs: readonly Pack[], mapId: string, keepOrder = false) {
   const compiled = compile(packs, mapId, parseRules, keepOrder)
   const setup = tacticsSetup(compiled)
-  // Only the naval steering system changed. Earlier recordings must
-  // keep its old behavior and hashes, while a new game resumed from
-  // the same state can safely use the current system.
+  // Play a film with the exact system versions which produced it.
+  // A save resumes on the current systems after its old identity is verified.
   let current: string | undefined
-  let legacy: typeof setup | undefined
-  let prior: string | undefined
-  function legacyAim(at: Snapshot<Tactics>) {
-    if (at.simulationHash === (current ??= setupHash(setup))) return false
-    legacy ??= tacticsSetup(compiled, undefined, true)
-    return at.simulationHash === (prior ??= setupHash(legacy))
+  let archives: Map<string, typeof setup> | undefined
+  function archived(at: Snapshot<Tactics>) {
+    if (at.simulationHash === (current ??= setupHash(setup))) return
+    if (!archives) {
+      const beforeTraffic = tacticsSetup(compiled, undefined, false, true)
+      const beforeNavalAim = tacticsSetup(compiled, undefined, true)
+      archives = new Map([
+        [setupHash(beforeTraffic), beforeTraffic],
+        [setupHash(beforeNavalAim), beforeNavalAim],
+      ])
+    }
+    return archives.get(at.simulationHash)
   }
   function create(
     initial: Snapshot<Tactics> | number,
@@ -98,19 +103,21 @@ export function scenario(packs: readonly Pack[], mapId: string, keepOrder = fals
     const { simulation, read } = Simulation.withReader(
       systems,
       typeof initial === 'number' ? { seed: initial, players: compiled.rules.map.players } : initial,
-      (s, player: number, frame?: FrameResult, overview: boolean = false, chart: boolean = false) =>
-        chart ? observer.chart(s, player) : observer(s, player, frame, overview),
+      (s, player: number, frame?: FrameResult, mode?: 'overview' | 'inspect' | 'chart') =>
+        mode === 'chart'
+          ? observer.chart(s, player)
+          : observer(s, player, frame, mode === 'overview', mode === 'inspect'),
     )
     const session = new Session<Tactics, Row, Info, Signal>(
       simulation,
       {
         sameRow: samePublishedRow,
-        detached(player, frame, overview) {
+        detached(player, frame, overview, inspect) {
           if (comparedAt !== frame?.tick) {
             results.clear()
             comparedAt = frame?.tick
           }
-          const projection = read(player, frame, overview)
+          const projection = read(player, frame, overview ? 'overview' : inspect ? 'inspect' : undefined)
           check('view' in projection, 'INVALID_PROJECTION')
           return projection
         },
@@ -120,17 +127,17 @@ export function scenario(packs: readonly Pack[], mapId: string, keepOrder = fals
     )
     return Object.assign(session, {
       chart(player: number) {
-        const chart = read(player, undefined, false, true)
+        const chart = read(player, undefined, 'chart')
         check('info' in chart, 'INVALID_CHART')
         return chart
       },
     })
   }
   const playback = (at: Snapshot<Tactics>, source: BatchSource) =>
-    create(at, source, undefined, legacyAim(at) ? legacy : setup)
+    create(at, source, undefined, archived(at) ?? setup)
   return {
     compiled,
-    upgradeSave: (at: Snapshot<Tactics>) => (legacyAim(at) ? { ...at, simulationHash: current! } : at),
+    upgradeSave: (at: Snapshot<Tactics>) => (archived(at) ? { ...at, simulationHash: current! } : at),
     start: (seed = 42) => create(seed),
     restore: (at: Snapshot<Tactics>, pending: CommittedBatch) => create(at, undefined, pending),
     playback,

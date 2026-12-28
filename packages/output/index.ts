@@ -7,6 +7,8 @@ export interface Grant {
   player: number
   topics: readonly Topic[]
   overview?: boolean
+  /** Read-only inspection within one seat's sight, never an input grant. */
+  inspect?: boolean
 }
 export interface View<Row, Info> {
   readonly nextTick: number
@@ -41,6 +43,7 @@ type Projector<S, R, I, E> = (
   player: number,
   frame?: FrameResult,
   overview?: boolean,
+  inspect?: boolean,
 ) => Projection<R, I, E>
 
 interface Subscription<R, I, E> {
@@ -148,21 +151,21 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
     integer(limit, 'limit', 2, 1024)
   }
 
-  #authorized(player: number, frame?: FrameResult, overview = false) {
+  #authorized(player: number, frame?: FrameResult, overview = false, inspect = false) {
     const result =
       typeof this.project === 'function'
-        ? structuredClone(this.project(this.#state, player, frame, overview))
-        : this.project.detached(this.#state, player, frame, overview)
+        ? structuredClone(this.project(this.#state, player, frame, overview, inspect))
+        : this.project.detached(this.#state, player, frame, overview, inspect)
     freeze(result)
     return result
   }
 
-  #projection({ player, overview }: Grant) {
-    // An overview must never satisfy a player's query, even for the same id.
-    const key = overview ? 'overview:' + player : player
+  #projection({ player, overview, inspect }: Grant) {
+    // Neither audience grant may satisfy a player's query for the same seat.
+    const key = overview ? 'overview:' + player : inspect ? 'inspect:' + player : player
     let value = this.#projections.get(key)
     if (!value) {
-      value = this.#authorized(player, this.#frame, overview)
+      value = this.#authorized(player, this.#frame, overview, inspect)
       this.#projections.set(key, value)
     }
     return value
@@ -184,7 +187,7 @@ export class OutputAdapter<State, Row extends { readonly id: number }, Info, Sig
       grant: structuredClone(grant),
       generation: ++this.#generation,
       active: true,
-      view: this.#authorized(grant.player, undefined, grant.overview).view,
+      view: this.#authorized(grant.player, undefined, grant.overview, grant.inspect).view,
       subscriptions: new Set(),
     }
     this.#entries.set(grant.id, entry)

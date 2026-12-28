@@ -100,6 +100,7 @@ export function localMatch(
     return seats[i].input
   }
   let allVision: ReturnType<Match['observe']> | undefined
+  const followers = new Map<number, ReturnType<Match['observe']>>()
   let closed = false
   let outputs = film ? observers(match) : seats.map((s) => s.output)
   if (!film && !createBot)
@@ -214,9 +215,17 @@ export function localMatch(
       check(!closed, 'REVOKED')
       return prepared.get(player) ?? match.chart(player)
     },
-    observe(player: number) {
+    observe(player: number, inspect = false) {
       const port = outputs[players.indexOf(player)]
       check(port, 'UNKNOWN_PLAYER')
+      if (inspect) {
+        let feed = followers.get(player)
+        if (!feed) {
+          feed = match.observe('inspect:' + player, player, ['state', 'events'], false, true)
+          followers.set(player, feed)
+        }
+        return feed
+      }
       return port
     },
     send(player: number, intent: PlayerIntent) {
@@ -298,6 +307,7 @@ export function localMatch(
       match = next
       outputs = ports
       allVision = undefined
+      followers.clear()
       cursor = reference.findIndex((mark) => mark.tick >= from)
       verify()
       return structuredClone(notes)

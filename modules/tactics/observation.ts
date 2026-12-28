@@ -42,6 +42,16 @@ import { levelAt } from './radiation.js'
 import type { Order, Point, Rules, Tactics, ReadActor } from './model.js'
 import { cellKey } from './path.js'
 
+/** Audience-only details. These never confer ownership or expose orders. */
+interface Inspection {
+  cargo: number
+  value: number
+  ammo: number
+  aircraftReady?: number
+  disguise?: { owner: number; type: string }
+  used?: number
+  crew?: { type: string; xp: number }[]
+}
 export interface Row extends Point {
   neutral?: string
   id: number
@@ -59,6 +69,7 @@ export interface Row extends Point {
     packingUntil?: number
     construction?: { start: number; end: number; reverse?: true }
     camouflaged?: true
+    inspection?: Inspection
     surfaced?: true
     diving?: true
     diveDepth?: number
@@ -127,11 +138,10 @@ export interface Row extends Point {
     readyAt: number
     fireAt: number | null
     controllers: number
-    status?: {
+    status?: Inspection & {
       replaces?: number
       primary?: true
       abilityPaused?: boolean
-      disguise?: { owner: number; type: string }
       plan?: PlanStep[]
       mission: Mission | null
       pathBlocked?: true
@@ -142,16 +152,10 @@ export interface Row extends Point {
       saleValue?: number
       bomb?: boolean
       controlled?: boolean
-      used?: number
       origin?: 'survivor' | 'airdrop'
-      aircraftReady?: number
       aircraftXP?: number[]
       firstPassenger?: string
-      crew?: { type: string; xp: number }[]
       rally: Point | null
-      cargo: number
-      value: number
-      ammo: number
       charge: number
       grant: string
       disabledUntil: number
@@ -193,6 +197,15 @@ export interface EconomyView extends House {
 }
 export interface Info {
   economy?: EconomyView
+  /** All houses, exclusively on the unrestricted overview. */
+  standings?: {
+    player: number
+    credits: number
+    income: number
+    supply: number
+    demand: number
+    low: boolean
+  }[]
   /** Visible seeker positions, without target ids or last-known coordinates. */
   seekers?: (Point & {
     z: number
@@ -251,6 +264,8 @@ export type Signal =
         | 'control:acquired'
         | 'control:released'
       subject?: WitnessedUnit
+      /** Attack on this side. Carries no attacker identity or location. */
+      underAttack?: true
       blastX?: number
       blastY?: number
       blastZ?: number
@@ -335,6 +350,7 @@ function chartType(rules: Rules, type: string) {
     unit,
     product,
     dive,
+    uniform,
     worker: tags.includes('worker'),
     robot: tags.includes('robot'),
     submerged: tags.includes('submerged'),
@@ -674,6 +690,7 @@ function sealRow(row: Row, poses?: Combat[]) {
     if (combat.takeoff) freeze(combat.takeoff)
     if (combat.tractor) freeze(combat.tractor)
     if (combat.designating) freeze(combat.designating)
+    if (combat.inspection) freeze(combat.inspection)
     Object.freeze<
       Covered<
         Combat,
@@ -688,6 +705,7 @@ function sealRow(row: Row, poses?: Combat[]) {
         | 'takeoff'
         | 'tractor'
         | 'designating'
+        | 'inspection'
         | 'missile'
       >
     >(combat)
@@ -825,6 +843,7 @@ export function createObserver(rules: Rules) {
   const seats = context(rules, survey)
   const types: ChartTypes | undefined = Object.isFrozen(rules) ? new Map() : undefined
   let audience: ReturnType<typeof context> | undefined
+  let followers: ReturnType<typeof context> | undefined
   function publication(s: State, frame?: FrameResult): Publication {
     // The audience and a seat may visit the same commit in either order.
     // Reuse the roster scan alone. All rows, masks and grants stay separate.
@@ -853,19 +872,23 @@ export function createObserver(rules: Rules) {
     // its identity without retaining a reference to the borrowed state.
     if (seats.publication?.tick !== s.nextTick || !seats.publication.source.has(s))
       seats.publication = publication(s)
-    const result = project(rules, s, player, seats, undefined, false, true)
+    const result = project(rules, s, player, seats, undefined, false, 'chart')
     Object.freeze(result.info.visible)
     freeze(result)
     return result
   }
-  const read = (s: State, player: number, frame?: FrameResult, overview = false) => {
-    const cache = overview ? (audience ??= context(rules, survey)) : seats
+  const read = (s: State, player: number, frame?: FrameResult, overview = false, inspect = false) => {
+    const cache = overview
+      ? (audience ??= context(rules, survey))
+      : inspect
+        ? (followers ??= context(rules, survey))
+        : seats
     if (frame && Object.isFrozen(frame) && frame.nextTick === s.nextTick && s.players.length > 1) {
       if (cache.publication?.frame !== frame || !cache.publication.source.has(s)) {
         cache.publication = publication(s, frame)
       }
     } else cache.publication = undefined
-    const result = project(rules, s, player, cache, frame, overview)
+    const result = project(rules, s, player, cache, frame, overview, inspect ? 'inspect' : undefined)
     // All public and private records are now complete and sealed.
     Object.freeze(result.view.rows)
     // This numeric array has no children, and may be reused for an ally.
@@ -893,6 +916,7 @@ function project(
   cache: ReturnType<typeof context>,
   frame?: FrameResult,
   overview?: boolean,
+  mode?: 'inspect',
 ): Projection<Row, Info, Signal>
 function project(
   rules: Rules,
@@ -901,7 +925,7 @@ function project(
   cache: ReturnType<typeof context>,
   frame: undefined,
   overview: false,
-  chart: true,
+  mode: 'chart',
 ): Chart
 function project(
   rules: Rules,
@@ -910,9 +934,11 @@ function project(
   cache: ReturnType<typeof context>,
   frame?: FrameResult,
   overview = false,
-  chart = false,
+  mode?: 'inspect' | 'chart',
 ): Projection<Row, Info, Signal> | Chart {
   check(s.players.includes(player), 'UNKNOWN_PLAYER')
+  const audience = overview || mode === 'inspect'
+  const chart = mode === 'chart'
   const { width, height } = rules.map
   const scans =
     s.globals.economy?.scans.filter(
@@ -1284,7 +1310,7 @@ function project(
     const d = profile?.product,
       status = e.parts.service
     if (status?.mineRestUntil !== undefined) continue
-    const hostile = !unmasked?.[i] && !overview && !!d && !allied(rules, player, e.owner)
+    const hostile = !unmasked?.[i] && !audience && !!d && !allied(rules, player, e.owner)
     const cover =
       d && !unmasked?.[i] && (hostile || d.camouflageDelay) ? disguise(rules, e, s.nextTick) : undefined
     let masked: { owner: number; type: string } | undefined
@@ -1366,7 +1392,7 @@ function project(
       info: { player, visible, ...(chartEconomy ? { economy: chartEconomy } : {}) },
     }
   }
-  return report(rules, s, player, frame, {
+  const result = report(rules, s, player, frame, {
     rows,
     visible,
     economy,
@@ -1377,6 +1403,22 @@ function project(
     links,
     pending,
   })
+  if (overview && grid) {
+    result.view.info.standings = s.players.map((id) => {
+      const house = s.globals.economy!.houses[id]!
+      const { supply, demand, low } =
+        id === player ? grid : network(rules, actors(id, false), house, id, s.nextTick)
+      return {
+        player: id,
+        credits: house.credits,
+        income: house.harvested + house.passiveIncome,
+        supply,
+        demand,
+        low,
+      }
+    })
+  }
+  return result
 
   // Only full observations need private orders, movement, weapon poses and
   // status. Keep this work off the building-memory and rejected-contact paths.
@@ -1530,7 +1572,7 @@ function project(
       if (weapon.spool && (weapon.spool.active || weapon.heat > 0)) combat.spinningBarrels = true
       if (status.hover) combat.hover = status.hover.height
       if (status.flight) combat.altitude = status.flight.height
-      if (tree && allied(rules, e.owner, player)) combat.camouflaged = true
+      if (tree && (audience || allied(rules, e.owner, player))) combat.camouflaged = true
       if (status.repairing) combat.repairing = true
       // An air command can lose its radar while Airborne keeps charging.
       const abilityPaused = !!(
@@ -1668,6 +1710,25 @@ function project(
       }
       if (status.packingUntil !== undefined && status.packingUntil >= now)
         combat.packingUntil = status.packingUntil! + 1
+      const uniform = audience && profile.uniform ? disguise(rules, e, now) : status.disguise
+      if (
+        audience &&
+        !row.own &&
+        e.owner &&
+        !e.parts.missile &&
+        (d.storage || d.ammo || d.airWing || uniform || d.occupants || status.passengers.length)
+      ) {
+        const detail: Inspection = { cargo: status.cargo, value: status.cargoValue, ammo: status.ammo }
+        if (uniform && uniform !== 'tree') detail.disguise = { ...uniform }
+        if (d.airWing)
+          detail.aircraftReady =
+            status.hangar?.filter((b) => !b.plane && b.readyAt <= now).length ?? d.airWing.size
+        if (status.passengers.length) {
+          detail.used = combat.occupiedSlots ?? status.passengers.length
+          detail.crew = status.passengers.map(({ type, xp }) => ({ type, xp }))
+        }
+        combat.inspection = detail
+      }
       if (row.own) {
         const { mission } = status
         const detail: NonNullable<typeof row.own.status> = {
@@ -1700,7 +1761,7 @@ function project(
           attacks.push({ site: e.id, source: status.attacker })
         const lane = d.producers.length && unitLane(d)
         if (lane && grid?.factories.get(lane)?.[0]?.id === e.id) detail.primary = true
-        if (status.disguise) detail.disguise = { ...status.disguise }
+        if (uniform && uniform !== 'tree') detail.disguise = { ...uniform }
         if (status.repairing && own && own.credits < buildingRepair(rules, e.type, health.hp).cost)
           detail.awaitingFunds = true
         if (status.repairSuppressed) detail.repairSuppressed = true
@@ -2014,10 +2075,17 @@ function report(
       )
         continue
       const { x, y } = data
+      // Effects usually need a witness at the target. A hit on an ally
+      // also belongs to the team, even if it kills the last spotter in fog.
+      const defended =
+        type === 'unit:damaged' &&
+        typeof data.owner === 'number' &&
+        data.owner > 0 &&
+        (overview || allied(rules, player, data.owner))
       if (
         typeof x === 'number' &&
         typeof y === 'number' &&
-        (witnesses?.includes(player) || (persistent && seen(y * width + x)))
+        (defended || witnesses?.includes(player) || (persistent && seen(y * width + x)))
       ) {
         const hit = type === 'unit:damaged' || type === 'unit:destroyed'
         const unit = typeof data.unit === 'string' ? data.unit : ''
@@ -2072,7 +2140,8 @@ function report(
             : undefined
         const known =
           victim &&
-          (victim.owner === player ||
+          (defended ||
+            victim.owner === player ||
             contact(victim.id) ||
             (type === 'unit:destroyed' &&
               seen(y * width + x) &&
@@ -2089,6 +2158,17 @@ function report(
         const aim = type === 'weapon:impact' ? contact(data.target) : undefined
         const shooter = type === 'weapon:fired' ? contact(data.entity) : undefined
         const hitContact = known && contact(victim.id)
+        const attacker =
+          defended && typeof data.source === 'number' && data.source > 0
+            ? byId(s.entities, data.source)
+            : undefined
+        const attack =
+          defended &&
+          known &&
+          Number(data.amount) > 0 &&
+          data.source !== data.entity &&
+          (Number(data.source) > 0 || typeof data.weapon === 'string') &&
+          (!attacker?.owner || !allied(rules, victim.owner, attacker.owner))
         const subject = hitContact
           ? witness(hitContact)
           : known
@@ -2103,6 +2183,7 @@ function report(
           x,
           y,
           ...(subject ? { subject } : {}),
+          ...(attack ? { underAttack: true } : {}),
           ...(weapon ? { weapon } : {}),
           ...(type === 'weapon:impact' &&
           typeof data.blastX === 'number' &&

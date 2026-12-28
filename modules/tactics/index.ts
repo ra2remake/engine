@@ -21,7 +21,7 @@ import {
 import { productionSettlement } from './production.js'
 import { operations } from './operations.js'
 import { battleCombat, legacyBattleCombat } from './battle-combat.js'
-import { navigation } from './navigation.js'
+import { legacyNavigation, navigation } from './navigation.js'
 import {
   building,
   initializeEconomy,
@@ -42,6 +42,7 @@ export function tacticsSetup(
       ? battleTriggers
       : standardTriggers,
   legacyNavalAim = false,
+  legacyMiners = legacyNavalAim,
 ): Setup<Tactics> {
   check(content.rules.triggerFingerprint === registry.fingerprint, 'TRIGGER_REGISTRY_MISMATCH')
   // Land-only rules have no moving naval gun. Their existing saves,
@@ -51,6 +52,12 @@ export function tacticsSetup(
     Object.entries(content.rules.strategy?.products ?? {}).some(
       ([id, d]) => d.group === 'naval' && content.rules.units[id]!.tags.includes('opportunity'),
     )
+  // Trucks with timed turns can keep mirroring a peer's detour. Preserve
+  // the simulation identity of simple, untimed gathering rules.
+  const minerTraffic =
+    !legacyMiners &&
+    !!content.rules.strategy?.timing &&
+    Object.values(content.rules.strategy.products).some((d) => d.group === 'vehicle' && d.storage > 0)
   return {
     rules: content.rules,
     systems: content.rules.strategy
@@ -58,7 +65,7 @@ export function tacticsSetup(
           validate,
           planning,
           operations,
-          navigation,
+          minerTraffic ? navigation : legacyNavigation,
           navalAim ? battleCombat : legacyBattleCombat,
           triggerSystem(registry),
           productionSettlement,
