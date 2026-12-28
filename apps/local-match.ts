@@ -1,6 +1,6 @@
 import { validateLock } from '../packages/content/index.js'
 import type { Pack } from '../packages/content/index.js'
-import { check, integer } from '../packages/contracts/data.js'
+import { check, digest, integer } from '../packages/contracts/data.js'
 import type { Json } from '../packages/contracts/data.js'
 import type { FrameResult, InputPort, PlayerIntent } from '../packages/contracts/protocol.js'
 import { sparseStream } from '../packages/input/replay.js'
@@ -68,13 +68,20 @@ export function localMatch(
   const auto = network ? false : (data?.auto ?? automatic)
   const first = data?.snapshot.state.nextTick ?? 0
   const replayAt = (at: Snapshot) => world.playback(at, file!.source!)
+  const resume = save && world.upgradeSave(save.snapshot)
   let match = film
     ? replayAt(film.snapshot)
     : save
-      ? world.restore(save.snapshot, save.pending)
+      ? world.restore(resume!, save.pending)
       : world.start(seed)
   if (data) {
-    check(data.tickRate === rules.tickRate && match.stateHash() === data.startHash, 'SNAPSHOT_MISMATCH')
+    // Verify a migrated save against the original snapshot identity,
+    // including every field of the actually restored state.
+    const restored =
+      resume && resume !== data.snapshot
+        ? digest({ ...match.capture(), simulationHash: data.snapshot.simulationHash })
+        : match.stateHash()
+    check(data.tickRate === rules.tickRate && restored === data.startHash, 'SNAPSHOT_MISMATCH')
     check(data.snapshot.state.players.join(',') === players.join(','), 'PLAYER_MISMATCH')
   }
   function observers(session: Match) {

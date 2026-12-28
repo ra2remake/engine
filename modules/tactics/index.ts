@@ -20,7 +20,7 @@ import {
 
 import { productionSettlement } from './production.js'
 import { operations } from './operations.js'
-import { battleCombat } from './battle-combat.js'
+import { battleCombat, legacyBattleCombat } from './battle-combat.js'
 import { navigation } from './navigation.js'
 import {
   building,
@@ -41,8 +41,16 @@ export function tacticsSetup(
     : content.rules.strategy
       ? battleTriggers
       : standardTriggers,
+  legacyNavalAim = false,
 ): Setup<Tactics> {
   check(content.rules.triggerFingerprint === registry.fingerprint, 'TRIGGER_REGISTRY_MISMATCH')
+  // Land-only rules have no moving naval gun. Their existing saves,
+  // live sessions and films can retain exactly the same identity.
+  const navalAim =
+    !legacyNavalAim &&
+    Object.entries(content.rules.strategy?.products ?? {}).some(
+      ([id, d]) => d.group === 'naval' && content.rules.units[id]!.tags.includes('opportunity'),
+    )
   return {
     rules: content.rules,
     systems: content.rules.strategy
@@ -51,7 +59,7 @@ export function tacticsSetup(
           planning,
           operations,
           navigation,
-          battleCombat,
+          navalAim ? battleCombat : legacyBattleCombat,
           triggerSystem(registry),
           productionSettlement,
           battleVictory,

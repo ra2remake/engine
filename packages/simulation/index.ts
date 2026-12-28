@@ -13,7 +13,7 @@ import type { DeepReadonly } from '../contracts/data.js'
 import type { CommittedBatch, Decision, FrameResult, Command } from '../contracts/protocol.js'
 import { RANDOM_ALGORITHM } from './random.js'
 import { World } from './world.js'
-import type { Schema, Setup, Snapshot, WorldState, System, Scheduled } from './world.js'
+import type { Limits, Schema, Setup, Snapshot, WorldState, System, Scheduled } from './world.js'
 
 type Start = { seed: number; players: readonly number[] }
 const protocol = 1
@@ -68,6 +68,29 @@ function validateBoundary<S extends Schema>(s: WorldState<S>, hasAction: (id: st
   }
 }
 
+const defaultLimits = { events: 16384, scheduled: 8192, actionsPerTick: 4096 }
+
+function signature(
+  rules: object,
+  limits: Limits,
+  ordered: readonly { id: string; version: string }[],
+  content: string,
+) {
+  const systems = ordered.map(({ id, version }) => ({ id, version }))
+  return digest({ protocol, random: RANDOM_ALGORITHM, limits, rules, systems, content })
+}
+
+// Select an archive's exact system versions before constructing a
+// session. The constructor still checks the supplied snapshot itself.
+export function setupHash<S extends Schema>(setup: Setup<S>) {
+  return signature(
+    setup.rules,
+    setup.limits ?? defaultLimits,
+    orderByDependencies(setup.systems),
+    setup.contentHash,
+  )
+}
+
 export class Simulation<S extends Schema> {
   readonly #world: World<S>
   readonly #systems: System<S>[]
@@ -94,7 +117,7 @@ export class Simulation<S extends Schema> {
   constructor(setup: Setup<S>, initial: Start | Snapshot<S>) {
     const rules = freeze(structuredClone(setup.rules))
     const limits = Object.freeze({
-      ...(setup.limits ?? { events: 16384, scheduled: 8192, actionsPerTick: 4096 }),
+      ...(setup.limits ?? defaultLimits),
     })
     for (const [key, n] of Object.entries(limits)) integer(n, key, 1, 1000000)
     this.#systems = orderByDependencies(setup.systems).map((sys) => Object.freeze({ ...sys }))
@@ -108,15 +131,7 @@ export class Simulation<S extends Schema> {
         this.#actions.set(identifier(id), handler)
       }
     }
-    const systems = this.#systems.map(({ id, version }) => ({ id, version }))
-    this.simulationHash = digest({
-      protocol,
-      random: RANDOM_ALGORITHM,
-      limits,
-      rules,
-      systems,
-      content: setup.contentHash,
-    })
+    this.simulationHash = signature(rules, limits, this.#systems, setup.contentHash)
     let state: WorldState<S>
     const restoring = 'protocol' in initial
     if (restoring) {

@@ -4,7 +4,7 @@ import type { BatchSource, CommittedBatch, FrameResult } from '../packages/contr
 import { check } from '../packages/contracts/data.js'
 import { Session } from '../packages/session/index.js'
 import { sameData } from '../packages/output/index.js'
-import { Simulation } from '../packages/simulation/index.js'
+import { Simulation, setupHash } from '../packages/simulation/index.js'
 import { parseRules } from '../modules/tactics/definitions.js'
 import { tacticsSetup } from '../modules/tactics/index.js'
 import { createObserver } from '../modules/tactics/observation.js'
@@ -65,10 +65,22 @@ function sameRow(a: ObservedRow, b: Row) {
 export function scenario(packs: readonly Pack[], mapId: string, keepOrder = false) {
   const compiled = compile(packs, mapId, parseRules, keepOrder)
   const setup = tacticsSetup(compiled)
+  // Only the naval steering system changed. Earlier recordings must
+  // keep its old behavior and hashes, while a new game resumed from
+  // the same state can safely use the current system.
+  let current: string | undefined
+  let legacy: typeof setup | undefined
+  let prior: string | undefined
+  function legacyAim(at: Snapshot<Tactics>) {
+    if (at.simulationHash === (current ??= setupHash(setup))) return false
+    legacy ??= tacticsSetup(compiled, undefined, true)
+    return at.simulationHash === (prior ??= setupHash(legacy))
+  }
   function create(
     initial: Snapshot<Tactics> | number,
     source?: BatchSource,
     pending?: CommittedBatch,
+    systems = setup,
   ): Match {
     const observer = createObserver(compiled.rules)
     // Several seats can see the very same combat data each tick.
@@ -84,7 +96,7 @@ export function scenario(packs: readonly Pack[], mapId: string, keepOrder = fals
       return equal
     }
     const { simulation, read } = Simulation.withReader(
-      setup,
+      systems,
       typeof initial === 'number' ? { seed: initial, players: compiled.rules.map.players } : initial,
       (s, player: number, frame?: FrameResult, overview: boolean = false, chart: boolean = false) =>
         chart ? observer.chart(s, player) : observer(s, player, frame, overview),
@@ -114,12 +126,18 @@ export function scenario(packs: readonly Pack[], mapId: string, keepOrder = fals
       },
     })
   }
+  const playback = (at: Snapshot<Tactics>, source: BatchSource) =>
+    create(at, source, undefined, legacyAim(at) ? legacy : setup)
   return {
     compiled,
+    upgradeSave: (at: Snapshot<Tactics>) => (legacyAim(at) ? { ...at, simulationHash: current! } : at),
     start: (seed = 42) => create(seed),
     restore: (at: Snapshot<Tactics>, pending: CommittedBatch) => create(at, undefined, pending),
-    playback: (at: Snapshot<Tactics>, source: BatchSource) => create(at, source),
+    playback,
     replay: (tape: Tape) =>
-      create(tape.start, new ReplayInput(tape.start.state.nextTick, tape.endTickExclusive, tape.batches)),
+      playback(
+        tape.start,
+        new ReplayInput(tape.start.state.nextTick, tape.endTickExclusive, tape.batches),
+      ),
   }
 }

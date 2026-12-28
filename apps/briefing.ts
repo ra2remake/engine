@@ -42,6 +42,7 @@ export function briefing(rules: ReadRules) {
       : {}),
     allyBase: match?.allyBase !== false,
     refund: strategy?.refund ?? 50,
+    multipleFactory: strategy?.multipleFactory ?? 100,
     bridgeStrength: strategy?.bridgeStrength ?? 0,
     bridges: match?.bridges ?? empty,
     ...(match?.underDeck ? { underDeck: match.underDeck } : {}),

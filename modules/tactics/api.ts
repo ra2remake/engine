@@ -9,6 +9,7 @@ export { cosine, sine } from './angles.js'
 export { startPull, advancePull } from './magnetic.js'
 export { descentTicks, parachuteHeight } from './parachute.js'
 export type { Lane } from './strategy.js'
+export { stageDelay } from './timing.js'
 export {
   specialLightTicks,
   chronoTransferTicks,

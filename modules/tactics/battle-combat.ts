@@ -144,6 +144,7 @@ function fire(
   e: Actor,
   currentGrid: (owner: number) => Network,
   area: () => Vicinity,
+  legacyNavalAim: boolean,
   mount?: NonNullable<ReturnType<typeof mountedGuns>>[number],
 ): Shell | undefined {
   const { order } = e.parts,
@@ -362,10 +363,17 @@ function fire(
     : target && meta.guidance?.level && !building(spec(w, target))
       ? movingCenter(w, target)
       : aim
-  // A passenger never rotates or delays the chassis.
+  // Passengers and opportunity shots never steer a moving hull.
+  // On a destroyer, aiming the fixed gun on each scan used to undo
+  // the turn onto the next water tile before the first step completed.
   if (
     !rider &&
-    !(order.kind === 'move' && !turret && d.group === 'vehicle' && def.tags.includes('opportunity'))
+    !(
+      order.kind === 'move' &&
+      !turret &&
+      (d.group === 'vehicle' || (d.group === 'naval' && !legacyNavalAim)) &&
+      def.tags.includes('opportunity')
+    )
   ) {
     const housed = tank && w.rules.strategy!.products[tank.type]!
     if (housed && housed.turnRate && s.bunker) {
@@ -1448,9 +1456,21 @@ export function defeatHouse(w: GameWorld, owner: number) {
 
 export const battleCombat: System<Tactics> = {
   id: 'combat:resolve',
-  version: 'battle-8',
+  version: 'battle-9',
   after: ['grid:move'],
-  update(w) {
+  update: resolveCombat(false),
+}
+
+// The snapshot layout is unchanged. A read-only replay still needs
+// the exact original firing sequence for each recorded checkpoint.
+export const legacyBattleCombat: System<Tactics> = {
+  ...battleCombat,
+  version: 'battle-8',
+  update: resolveCombat(true),
+}
+
+function resolveCombat(legacyNavalAim: boolean) {
+  return (w: GameWorld) => {
     // No impacts occur until the firing pass has finished. The power
     // grid is invariant throughout it and idle armies need no survey.
     const grids: Network[] = []
@@ -1494,7 +1514,7 @@ export const battleCombat: System<Tactics> = {
         const mounts = order.kind === 'bombard' ? undefined : mountedGuns(w, e, spotters)
         if (mounts) {
           for (const mount of mounts) {
-            const shot = fire(w, e, currentGrid, spotters, mount)
+            const shot = fire(w, e, currentGrid, spotters, legacyNavalAim, mount)
             if (shot) w.globals.shots.push(shot)
           }
           continue
@@ -1507,7 +1527,7 @@ export const battleCombat: System<Tactics> = {
           !e.parts.service?.structuralBeam
         )
           continue
-        let shot = fire(w, e, currentGrid, spotters)
+        let shot = fire(w, e, currentGrid, spotters, legacyNavalAim)
         if (shot) {
           w.globals.shots.push(shot)
           if (
@@ -1516,7 +1536,7 @@ export const battleCombat: System<Tactics> = {
           ) {
             const count = w.rules.strategy!.weapons[shot.weapon]!.burst
             for (let n = 1; n < count && e.parts.service.burst; n++) {
-              shot = fire(w, e, currentGrid, spotters)
+              shot = fire(w, e, currentGrid, spotters, legacyNavalAim)
               if (!shot) break
               w.globals.shots.push(shot)
             }
@@ -1640,5 +1660,5 @@ export const battleCombat: System<Tactics> = {
       }
     }
     disengage(w, true)
-  },
+  }
 }
