@@ -219,7 +219,7 @@ export const victory = {
   id: 'objectives:victory',
   version: '1',
   after: ['objectives:events'],
-  update(w) {
+  update(w, keepWalls = false) {
     const { players, scoreLimit, eliminate } = w.rules.map
     const claims = new Set(w.globals.winners)
     if (scoreLimit > 0) for (const p of players) if (w.globals.scores[p]! >= scoreLimit) claims.add(p)
@@ -239,6 +239,7 @@ export const victory = {
           // Player depots, captured sites and surviving troops never count.
           for (const e of w.roster()) {
             if (!e.owner || alive.has(e.owner) || !front.bases.some((b) => b.owner === e.owner)) continue
+            if (keepWalls && tagged(w.rules, e.type, 'wall')) continue
             const group = spec(w, e).group
             if (group === 'structure' || group === 'defense')
               for (const id of players) if (allied(w.rules, id, e.owner)) alive.add(id)
@@ -258,7 +259,12 @@ export const victory = {
             )
               continue
             const d = spec(w, e)
-            if (d.group === 'civilian' || tagged(w.rules, e.type, 'insignificant')) continue
+            if (
+              d.group === 'civilian' ||
+              tagged(w.rules, e.type, 'insignificant') ||
+              (keepWalls && tagged(w.rules, e.type, 'wall'))
+            )
+              continue
             if (
               w.rules.map.match!.shortGame &&
               d.group !== 'structure' &&
@@ -282,7 +288,7 @@ export const victory = {
             house(w, id).eliminated = true
             w.emit('player:defeated', { owner: id })
           }
-          for (const id of defeated) defeatHouse(w, id)
+          for (const id of defeated) defeatHouse(w, id, keepWalls)
           disengage(w)
           if (!defeated.length) break
           alive = survivors()
@@ -305,10 +311,18 @@ export const victory = {
 
 // Practice belongs to the skirmish rules. Scenarios without that module
 // retain their original objectives, version fingerprint and replay history.
-export const battleVictory: System<Tactics> = {
+export const legacyBattleVictory: System<Tactics> = {
   ...victory,
   version: '2',
   update(w) {
     if (!w.rules.map.match?.practice) victory.update(w)
+  },
+}
+
+export const battleVictory: System<Tactics> = {
+  ...legacyBattleVictory,
+  version: '3',
+  update(w) {
+    if (!w.rules.map.match?.practice) victory.update(w, true)
   },
 }

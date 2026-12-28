@@ -16,6 +16,7 @@ import {
   triggerSystem,
   victory,
   battleVictory,
+  legacyBattleVictory,
 } from './triggers.js'
 
 import { productionSettlement } from './production.js'
@@ -43,6 +44,7 @@ export function tacticsSetup(
       : standardTriggers,
   legacyNavalAim = false,
   legacyMiners = legacyNavalAim,
+  legacyWalls = legacyMiners,
 ): Setup<Tactics> {
   check(content.rules.triggerFingerprint === registry.fingerprint, 'TRIGGER_REGISTRY_MISMATCH')
   // Land-only rules have no moving naval gun. Their existing saves,
@@ -58,6 +60,11 @@ export function tacticsSetup(
     !legacyMiners &&
     !!content.rules.strategy?.timing &&
     Object.values(content.rules.strategy.products).some((d) => d.group === 'vehicle' && d.storage > 0)
+  // Keep the original objectives of the standalone, untimed demo rules.
+  const persistentWalls =
+    !legacyWalls &&
+    !!content.rules.strategy?.timing &&
+    Object.values(content.rules.units).some((u) => u.tags.includes('wall'))
   return {
     rules: content.rules,
     systems: content.rules.strategy
@@ -69,7 +76,7 @@ export function tacticsSetup(
           navalAim ? battleCombat : legacyBattleCombat,
           triggerSystem(registry),
           productionSettlement,
-          battleVictory,
+          persistentWalls ? battleVictory : legacyBattleVictory,
           ...(content.rules.map.match?.fogOfWar === false ? [exploration] : []),
         ]
       : [validate, movement, combat, triggerSystem(registry), victory],

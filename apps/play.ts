@@ -72,9 +72,11 @@ export function scenario(packs: readonly Pack[], mapId: string, keepOrder = fals
   function archived(at: Snapshot<Tactics>) {
     if (at.simulationHash === (current ??= setupHash(setup))) return
     if (!archives) {
+      const beforeWalls = tacticsSetup(compiled, undefined, false, false, true)
       const beforeTraffic = tacticsSetup(compiled, undefined, false, true)
       const beforeNavalAim = tacticsSetup(compiled, undefined, true)
       archives = new Map([
+        [setupHash(beforeWalls), beforeWalls],
         [setupHash(beforeTraffic), beforeTraffic],
         [setupHash(beforeNavalAim), beforeNavalAim],
       ])

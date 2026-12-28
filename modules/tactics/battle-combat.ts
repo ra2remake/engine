@@ -1423,7 +1423,7 @@ export function disengage(w: GameWorld, moveLifts = false) {
 // Victory is evaluated after the normal projectile pass. Resolve only
 // newly queued, immediate explosions, including their secondary blasts.
 // Never advance the rest of the flight and projectile clocks twice.
-export function defeatHouse(w: GameWorld, owner: number) {
+export function defeatHouse(w: GameWorld, owner: number, keepWalls: boolean) {
   const shots = w.globals.shots
   let kept = shots.length
   let index: Vicinity | undefined,
@@ -1442,6 +1442,9 @@ export function defeatHouse(w: GameWorld, owner: number) {
     removed = false
     for (const e of w.entities()) {
       if (e.owner !== owner || e.parts.missile || e.parts.control.controller !== null) continue
+      // Leave the original segments in place. Explosions and normal
+      // wall-breaking weapons can still destroy them after elimination.
+      if (keepWalls && tagged(w.rules, e.type, 'wall')) continue
       injure(w, e, e.parts.health.hp, 0, false, area, undefined, false, true)
       if (!w.get(e.id)) removed = true
     }
