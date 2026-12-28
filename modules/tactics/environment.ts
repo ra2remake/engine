@@ -60,6 +60,7 @@ function collect(w: GameWorld, e: Actor, type: number, p: Point, rolled: boolean
     h = house(w, e.owner)
   let recipient = e.owner
   let amount = 0
+  let rewardUnit: string | undefined
   const credit = () => {
     amount = rules.crateMoney
     if (rules.timing) {
@@ -124,7 +125,9 @@ function collect(w: GameWorld, e: Actor, type: number, p: Point, rolled: boolean
           tagged(w.rules, k, 'bonus-unit')
         )
       })
-      if (!units.length || !add(units[w.random.below('crates:vehicle', units.length)]!)) credit()
+      const unit = units.length && units[w.random.below('crates:vehicle', units.length)]
+      if (unit && add(unit)) rewardUnit = unit
+      else credit()
       break
     }
     case 8:
@@ -167,7 +170,13 @@ function collect(w: GameWorld, e: Actor, type: number, p: Point, rolled: boolean
       blast(w, p, type === 16 ? 5 : 2, type === 16 ? 1000 : 500, e.id)
       break
   }
-  w.emit('crate:collected', { owner: recipient, unit: labels[type]!, amount, ...p })
+  w.emit('crate:collected', {
+    owner: recipient,
+    unit: labels[type]!,
+    amount,
+    ...(rewardUnit ? { rewardUnit } : {}),
+    ...p,
+  })
 }
 function scatter(w: GameWorld, count: number) {
   if (!count) return

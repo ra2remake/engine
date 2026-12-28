@@ -212,7 +212,7 @@ export function flightFraction(ticks: number, duration: number, speed: number, f
   return travel(ticks) / travel(duration)
 }
 
-function course(rules: ReadRules, e: ReadActor) {
+function course(rules: ReadRules, e: ReadActor, rise = 0) {
   const { from, shot, heading, second, offset, targetHeight } = e.parts.missile!
   const flight = rules.strategy!.weapons[shot.weapon]!.flight
   if (!flight?.course || heading === undefined) return
@@ -223,7 +223,7 @@ function course(rules: ReadRules, e: ReadActor) {
     shot.y - from.y + (offset?.y ?? 0) / 2,
     heading,
     !!second,
-    targetHeight,
+    (targetHeight ?? 0) + rise,
   )
 }
 
@@ -814,24 +814,42 @@ export function missileBlast(rules: ReadRules, e: ReadActor, tick?: number): Bla
 export interface MissilePose {
   progress: number
   lift?: number
+  /** Height above the projected cell. Gameplay uses lift in the launch frame. */
+  visualLift?: number
   pitch?: number
   heading?: number
   ignition?: 1 | 2
   trail?: true
 }
 
-export function missilePosition(rules: ReadRules, e: ReadActor, tick: number): Point & MissilePose {
+export function missilePosition(
+  rules: ReadRules,
+  e: ReadActor,
+  tick: number,
+  terrain?: { ground: number; rise: number },
+): Point & MissilePose {
   const { from, shot, launch } = e.parts.missile!
   const time = Math.max(0, Math.min(tick, shot.due) - launch),
     duration = shot.due - launch
   const meta = rules.strategy!.weapons[shot.weapon]!
   const flight = meta.flight
+  const relief = terrain && (terrain.ground || terrain.rise) ? terrain : undefined
   if (flight?.course) {
     const rail = flight.course
     const preparation = rail.initialPitch !== undefined ? (meta.windup ?? 0) : 0
     const track = course(rules, e)
     if (track?.length) {
       const point = rocketStep(track, rail, preparation, time)
+      // Native rail launches climb to the same absolute cruise height over
+      // sea and cliffs. Only the dive changes for a raised target. Keep the
+      // original horizontal track and fuse clock for replays and AA fire.
+      const dive =
+        relief && relief.rise > 0 && point.pitch < 0 ? course(rules, e, relief.rise) : undefined
+      const pose = dive?.length ? rocketStep(dive, rail, preparation, time) : point
+      // If there is no higher intercept (including a downward shot),
+      // blend the altitude difference in only on the descent.
+      const descent =
+        !dive && point.pitch < 0 ? Math.max(0, 1 - (point.z * 100) / Math.max(1, flight.altitude)) : 0
       // The motor starts after the pause and tilt stages. Submerged
       // launchers also vent on release and while lifting through water.
       const submerged = rail.height < 0
@@ -843,7 +861,8 @@ export function missilePosition(rules: ReadRules, e: ReadActor, tick: number): P
         y: from.y + point.y / 256,
         progress: Math.max(0, time - preparation) / Math.max(1, duration - preparation),
         lift: point.z,
-        pitch: point.pitch,
+        ...(relief ? { visualLift: pose.z - relief.ground + relief.rise * descent } : {}),
+        pitch: pose.pitch,
         heading: point.heading / 32,
       }
     }
@@ -854,10 +873,12 @@ export function missilePosition(rules: ReadRules, e: ReadActor, tick: number): P
   const progress = flight
     ? flightFraction(elapsed, duration - delay, rules.weapons[shot.weapon]!.speed, flight)
     : t * t * (3 - 2 * t)
+  const arc = flight?.course ? (4 * progress * (1 - progress) * flight.altitude) / 100 : 0
   return {
     ...(flight?.course
       ? {
-          lift: Math.round((4 * progress * (1 - progress) * flight.altitude) / 100),
+          lift: Math.round(arc),
+          ...(relief ? { visualLift: Math.round(arc + progress * relief.rise) - relief.ground } : {}),
           pitch: 1 - 2 * progress,
           ...(time === delay ? { ignition: 1 as const } : {}),
           ...(time >= delay && elapsed % 3 === 0 ? { trail: true as const } : {}),

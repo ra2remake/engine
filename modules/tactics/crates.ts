@@ -1,6 +1,6 @@
 import { pointKey, spec, tagged, building, footprint } from './base.js'
 import { position } from './model.js'
-import type { GameWorld, Actor, Point } from './model.js'
+import type { GameWorld, Actor, Point, ReadRules } from './model.js'
 
 // Native OverlayData 255 defers the draw until pickup. The simulation's
 // explicit crate IDs are independent of the engine's powerup table order.
@@ -8,7 +8,10 @@ export const unspecified = 255
 export const money = 3
 // In single-player maps an uncontrolled house cannot enter a crate
 // cell. In multiplayer each player can collect their own rewards.
-export function mayCollect(w: GameWorld, owner: number) {
+export function mayCollect(
+  w: { rules: ReadRules; state: { players: readonly number[] } },
+  owner: number,
+) {
   const match = w.rules.map.match
   return (
     !match?.soloCrates ||

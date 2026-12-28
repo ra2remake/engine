@@ -770,6 +770,15 @@ function harvest(
   )
     return
   if (d.worker && building(d)) return
+  // Moving a truck out of a bottleneck cancels its return mission, but
+  // leaves the load aboard. A fresh harvest order must unload it first.
+  // A partially filled final slot still has room for more ore.
+  if (!m.returning && !s.partialLoad && s.cargo >= Math.max(1, d.storage)) {
+    if (m.target && !manager) s.oreTarget = m.target
+    m.target = null
+    m.returning = true
+    delete m.phase
+  }
   if (m.returning) {
     if (m.phase === 'finishing') delete m.phase
     dock(w, e, m)

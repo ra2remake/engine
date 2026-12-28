@@ -1,4 +1,5 @@
 import { direction } from './angles.js'
+import { mayCollect } from './crates.js'
 import { depositRevision } from './deposits.js'
 import { surveys, updateSurvey, type Survey } from './survey.js'
 import { planeBank, deploymentFrame } from './flight.js'
@@ -20,6 +21,7 @@ import { exploredArea, exploredCell, SightMask, sightSources, directSight } from
 import { catalogue } from './catalogue.js'
 import {
   landedEmplacement,
+  level,
   center,
   incomeInterval,
   network,
@@ -171,6 +173,7 @@ export interface EconomyView extends House {
   intentLines?: { from: Point; to: Point; attack?: true }[]
   rubble?: (Point & { type: string })[]
   crates: Point[]
+  crateLocked?: true
   hazards: { at: Point; until: number; range: number; intensity?: number }[]
   breached: number[]
   bridgeDamage: Record<number, number>
@@ -263,6 +266,7 @@ export type Signal =
       type: 'battle:notice'
       kind: string
       factory?: string
+      rewardUnit?: string
       owner: number
       unit: string
       trail?: Point
@@ -1153,6 +1157,9 @@ function project(
         breached,
         ...(rubble?.length ? { rubble } : {}),
         crates,
+        ...(rules.map.match?.soloCrates && !mayCollect({ rules, state: s }, player)
+          ? { crateLocked: true }
+          : {}),
         hazards,
         bridgeDamage,
         satellite,
@@ -1583,7 +1590,12 @@ function project(
         if (status.healedAt) combat.healedAt = status.healedAt
       }
       if (e.parts.missile) {
-        const { x, y, ...motion } = missilePosition(rules, e, now - 1)
+        const { from, shot } = e.parts.missile
+        const launchLevel = level(rules, from)
+        const { x, y, ...motion } = missilePosition(rules, e, now - 1, {
+          ground: (level(rules, cell) - launchLevel) * 104,
+          rise: (level(rules, shot) - launchLevel) * 104,
+        })
         combat.missile = {
           weapon: e.parts.missile.shot.weapon,
           ...motion,
@@ -2183,6 +2195,7 @@ function report(
         ([
           'unit:panic',
           'bridge:collapsed',
+          'crate:collected',
           'ore:spawned',
           'ability:origin',
           'ability:mutation',
@@ -2210,6 +2223,9 @@ function report(
         kind: type,
         ...(type === 'production:delivered' && typeof data.factory === 'string'
           ? { factory: data.factory }
+          : {}),
+        ...(type === 'crate:collected' && typeof data.rewardUnit === 'string'
+          ? { rewardUnit: data.rewardUnit }
           : {}),
         owner: data.owner,
         unit: String(data.unit ?? data.ability ?? ''),
