@@ -3,6 +3,7 @@ import { wallAt } from './walls.js'
 import { allied, CELL, inside, position } from './model.js'
 import type { Actor, GameWorld, Point, ReadRules } from './model.js'
 import type { Armament } from './strategy.js'
+import type { PathTerrain } from './path.js'
 import { angle, turnScale } from './angles.js'
 import { guidedLaunch, shellFlight, turretMuzzle, type Mount, type BlastPoint } from './trajectory.js'
 
@@ -20,8 +21,9 @@ export function groundRange(rules: ReadRules, from: Point, to: Point, range: num
 // Trace cell centres. Compare the next vertical and horizontal boundary
 // times as integer products, stepping both axes at an exact corner. Only
 // intervening cells screen the target, so the wall itself stays attackable.
+// A public briefing can trace cliffs without a live world or hidden walls.
 export function lineOfFire(
-  rules: ReadRules,
+  rules: Pick<PathTerrain, 'map'> & Pick<ReadRules, 'strategy'>,
   from: Point,
   to: Point,
   meta: Projectile,

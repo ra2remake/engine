@@ -11,6 +11,7 @@ import { building, footprint, siteClear, withinBase, ring } from './foundation.j
 export { footprint, ring, building } from './foundation.js'
 import { allied, facing, position, spawnUnit, terrainSpeed, CELL, distanceSquared } from './model.js'
 import type { GameWorld, Actor, ReadActor, ReadRules, Point } from './model.js'
+import type { PathTerrain } from './path.js'
 import type {
   BuildJob,
   Product,
@@ -103,7 +104,7 @@ export function structureAt(w: GameWorld, key: number) {
   return cells.get(key)
 }
 
-export const level = (rules: ReadRules, p: Point) =>
+export const level = (rules: Pick<PathTerrain, 'map'>, p: Point) =>
   parseInt(
     (p.under
       ? rules.map.match?.underDeck?.[p.y * rules.map.width + p.x]?.[1]

@@ -13,7 +13,7 @@ export { regions, staticRegions, reachable, partition, canApproach } from './con
 
 // The bot planner can run the same search on public terrain and its
 // own observations without a simulation, spawn list or hidden rules.
-type PathTerrain = {
+export type PathTerrain = {
   terrain: ReadRules['terrain']
   map: Pick<ReadRules['map'], 'width' | 'height' | 'tiles' | 'diagonal' | 'levels'> & {
     match?: Pick<NonNullable<ReadRules['map']['match']>, 'underDeck'>
