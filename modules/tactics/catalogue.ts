@@ -40,7 +40,7 @@ function dependencies(own: DeepReadonly<House>, grid: Network) {
 
 // One immutable ruleset and one last answer per seat. Orders themselves
 // always call the authority's current requirements, even on a cache hit.
-export function catalogue(rules: ReadRules) {
+export function catalogue(rules: ReadRules, bonusPricing = true) {
   const products = Object.entries(rules.strategy?.products ?? {}).filter(
     ([, d]) => d.tech >= 0 && d.group !== 'civilian',
   )
@@ -59,7 +59,7 @@ export function catalogue(rules: ReadRules) {
       const reason = requirements(rules, own, grid, id)
       if (!reason) {
         options.available.push(id)
-        options.prices[id] = price(rules, grid, id)
+        options.prices[id] = price(rules, grid, id, bonusPricing)
       } else if (
         reason === 'BUILD_LIMIT' ||
         reason === 'NO_PAD' ||

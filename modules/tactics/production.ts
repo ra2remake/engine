@@ -63,7 +63,7 @@ export function owned(w: GameWorld, c: Command) {
     ? unit
     : undefined
 }
-function queue(w: GameWorld, c: Command) {
+function queue(w: GameWorld, c: Command, splitBonus = true) {
   const h = house(w, c.playerId)
   if (h.eliminated) return 'DEFEATED'
   const { type, lane, index = 0, count = 1 } = c.payload
@@ -87,7 +87,7 @@ function queue(w: GameWorld, c: Command) {
         d.limit - (grid.counts.get(type) ?? 0) - list.filter((j) => j.type === type).length,
       )
     if (line === 'aircraft') amount = Math.min(amount, grid.pads - grid.aircraft - list.length)
-    const cost = price(w.rules, grid, type)
+    const cost = price(w.rules, grid, type, splitBonus)
     w.emit('production:accepted', { owner: c.playerId, unit: type })
     for (let i = 0; i < amount; i++)
       list.push({ type, cost, paid: 0, work: 0, paused: false, stuck: false })
@@ -421,6 +421,11 @@ function unitCommand(w: GameWorld, c: Command) {
   s.deployed = !s.deployed
   return null
 }
+// Archived matches charged the full structural price even for a free vehicle.
+export function legacyQueue(w: GameWorld, c: Command) {
+  return queue(w, c, false)
+}
+
 export const productionCommands = {
   'build:queue': queue,
   'build:cancel': queue,

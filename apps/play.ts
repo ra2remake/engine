@@ -6,7 +6,7 @@ import { Session } from '../packages/session/index.js'
 import { sameData } from '../packages/output/index.js'
 import { Simulation, setupHash } from '../packages/simulation/index.js'
 import { parseRules } from '../modules/tactics/definitions.js'
-import { tacticsSetup } from '../modules/tactics/index.js'
+import { tacticsRevisions, tacticsSetup } from '../modules/tactics/index.js'
 import { createObserver } from '../modules/tactics/observation.js'
 import type { Row, Info, Signal, Chart } from '../modules/tactics/observation.js'
 import type { Tactics } from '../modules/tactics/model.js'
@@ -72,14 +72,11 @@ export function scenario(packs: readonly Pack[], mapId: string, keepOrder = fals
   function archived(at: Snapshot<Tactics>) {
     if (at.simulationHash === (current ??= setupHash(setup))) return
     if (!archives) {
-      const beforeWalls = tacticsSetup(compiled, undefined, false, false, true)
-      const beforeTraffic = tacticsSetup(compiled, undefined, false, true)
-      const beforeNavalAim = tacticsSetup(compiled, undefined, true)
-      archives = new Map([
-        [setupHash(beforeWalls), beforeWalls],
-        [setupHash(beforeTraffic), beforeTraffic],
-        [setupHash(beforeNavalAim), beforeNavalAim],
-      ])
+      archives = new Map()
+      for (const before of tacticsRevisions) {
+        const previous = tacticsSetup(compiled, undefined, before)
+        archives.set(setupHash(previous), previous)
+      }
     }
     return archives.get(at.simulationHash)
   }
@@ -89,7 +86,7 @@ export function scenario(packs: readonly Pack[], mapId: string, keepOrder = fals
     pending?: CommittedBatch,
     systems = setup,
   ): Match {
-    const observer = createObserver(compiled.rules)
+    const observer = createObserver(compiled.rules, systems.bonusPricing)
     // Several seats can see the very same combat data each tick.
     // Compare only exact pairs of public rows within this publication.
     const results = new Map<Row, { before: Row; equal: boolean }>()

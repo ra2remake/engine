@@ -611,9 +611,22 @@ function discounted(amount: number, group: keyof PriceGroups, plants: PriceGroup
   }
   return Math.min(100000000, Number(numerator / denominator))
 }
-export function price(rules: ReadRules, grid: Network, type: string) {
+export function price(rules: ReadRules, grid: Network, type: string, splitBonus = true): number {
   const cost = rules.units[type]!.cost,
     d = rules.strategy!.products[type]!
+  // FreeUnit is included in the quoted price. Industrial Plants discount
+  // the vehicle, not the entire refinery. Truncate the two parts separately.
+  // The explicit Soylent and the build timer are independent of this quote.
+  if (
+    splitBonus &&
+    d.bonus &&
+    rules.strategy!.timing &&
+    (d.group === 'structure' || d.group === 'defense')
+  ) {
+    const shell = Math.max(0, cost - rules.units[d.bonus]!.cost)
+    const structure = grid.costBonus ? discounted(shell, d.group, grid.costBonus) : shell
+    return Math.min(100000000, structure + price(rules, grid, d.bonus, false))
+  }
   if (grid.costBonus && d.group !== 'civilian') {
     const group = d.group === 'naval' ? 'vehicle' : d.group
     return discounted(cost, group, grid.costBonus)

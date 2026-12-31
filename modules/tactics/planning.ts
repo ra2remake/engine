@@ -8,7 +8,7 @@ import { action, operationCommands } from './operations.js'
 import { crushable } from './occupation.js'
 import { continuation, decodePlan, planStep } from './plan.js'
 import type { PlanStep, UnitPlan } from './plan.js'
-import { owned } from './production.js'
+import { legacyQueue, owned } from './production.js'
 import { canSee } from './targeting.js'
 
 type Handler = (w: GameWorld, c: Command) => string | null
@@ -185,7 +185,7 @@ function advance(w: GameWorld, e: Actor, plan: UnitPlan) {
 
 export const planning: System<Tactics> = {
   id: 'strategy:plans',
-  version: '1',
+  version: '2',
   commands: {
     ...Object.fromEntries(
       Object.entries(handlers).map(([kind, handler]) => [
@@ -201,4 +201,10 @@ export const planning: System<Tactics> = {
       if (plan) advance(w, e, plan)
     }
   },
+}
+
+export const legacyPlanning: System<Tactics> = {
+  ...planning,
+  version: '1',
+  commands: { ...planning.commands, 'build:queue': legacyQueue },
 }

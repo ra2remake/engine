@@ -92,6 +92,31 @@ function engages(w: GameWorld, e: Actor, target: Actor) {
 // Outside those passes (commands, captures and impacts) read live power.
 type Spotters = (() => Vicinity) & { grid?: (id: number) => Network }
 
+export interface TargetingPolicy {
+  preferAir: boolean
+  combatSight: boolean
+}
+
+// In a skirmish, both sides can acquire an in-range enemy under shroud.
+// A campaign player needs sight on first contact. In either mode the
+// lock survives loss of ordinary vision, but not undetected stealth.
+export function combatContact(
+  w: GameWorld,
+  e: Actor,
+  target: Actor,
+  area: Spotters,
+  policy: TargetingPolicy,
+  phase: 'scan' | 'track',
+  force = false,
+) {
+  const match = w.rules.map.match!
+  const throughShroud =
+    policy.combatSight &&
+    !!e.owner &&
+    (phase === 'track' || !match.campaignSight || !!match.computerPlayers?.includes(e.owner))
+  return canSee(w, e.owner, target, e, area, force, throughShroud)
+}
+
 export function canSee(
   w: GameWorld,
   owner: number,
@@ -99,6 +124,7 @@ export function canSee(
   viewer?: ReadActor,
   area?: Spotters,
   force = false,
+  throughShroud = false,
 ): boolean {
   const target = 'parts' in subject ? subject : undefined
   if (target?.parts.service?.leap || target?.parts.service?.mineRestUntil !== undefined) return false
@@ -131,6 +157,7 @@ export function canSee(
   const masked = cover === 'tree'
   const hidden = target && (masked || concealed(w.rules, target, w.tick))
   const diving = !!target && tagged(w.rules, target.type, 'dive')
+  if (throughShroud && target && !cover && !hidden && (!diving || !submerged(target, w.tick))) return true
   const grid = (id: number) => area?.grid?.(id) ?? gridFor(w, id)
   if (diving && owner && psychicSonar(w.rules, grid(owner), at)) return true
   // The attacking unit is its own spotter for most direct shots. In a
@@ -896,39 +923,62 @@ function defends(w: GameWorld, target: Actor, attacker?: Actor) {
       (tagged(w.rules, target.type, 'garrison') || tagged(w.rules, target.type, 'open')))
   )
 }
-// Moving fire uses the first eligible ID, while ordinary acquisition
-// uses the best distance score. Both apply exact range and vision tests.
+function watchesAir(w: GameWorld, set: Loadout): boolean {
+  if (set.crew) return set.crew.some((load) => watchesAir(w, load))
+  const weapons = w.rules.strategy!.weapons
+  return !!(weapons[set.primary]?.air || weapons[set.antiAir]?.air)
+}
+
+// Keep the first eligible ID within each domain while moving. An air
+// contact outside actual firing range must never suppress a ground shot.
 export function opportunityTarget(
   w: GameWorld,
   e: Actor,
   area: () => Vicinity,
+  policy: TargetingPolicy,
   set = armament(w, e),
   scanRange?: number,
   at = position(e),
+  airOnly = false,
 ) {
   if (!set) return
+  const { preferAir } = policy
+  const watch = preferAir && watchesAir(w, set)
   const range = scanRange ?? maximumRange(w, set)
   const eligible = (enemy: Actor) => {
     if (!engages(w, e, enemy) || allied(w.rules, e.owner, enemy.owner) || !defends(w, enemy)) return false
-    const dist = distanceSquared(at, nearActor(w, at, enemy))
+    const dist = preferAir
+      ? targetDistanceSquared(w, at, enemy, nearActor(w, at, enemy))
+      : distanceSquared(at, nearActor(w, at, enemy))
     if (dist > range ** 2) return false
     const choice = choose(w, e, enemy, set)
     return (
       choice &&
+      (!airOnly || choice.air) &&
+      (!preferAir || dist >= choice.meta.minimum ** 2) &&
       automaticTarget(w, e, enemy, choice) &&
       choice.meta.effect !== 'tractor' &&
       !(choice.meta.effect === 'drain' && service(e).flight?.disc?.arrived) &&
       dist <= choice.range ** 2 &&
-      canSee(w, e.owner, enemy, e, area)
+      combatContact(w, e, enemy, area, policy, 'scan')
     )
   }
   // Keep a valid contact during a turret pivot without rebuilding the
   // sorted vicinity every tick. Riders track their own contacts separately.
   const last = scanRange === undefined && service(e).lastTarget
   const previous = last && w.get(last)
-  if (previous && eligible(previous)) return previous
-  for (const enemy of area().ordered(at, Math.ceil(range / CELL))) if (eligible(enemy)) return enemy
-  return undefined
+  let ground: Actor | undefined
+  if (previous && eligible(previous)) {
+    if (!watch || airborne(w, previous)) return previous
+    ground = previous
+  }
+  for (const enemy of area().ordered(at, Math.ceil(range / CELL))) {
+    if ((airOnly || ground) && !airborne(w, enemy)) continue
+    if (!eligible(enemy)) continue
+    if (!watch || airborne(w, enemy)) return enemy
+    ground = enemy
+  }
+  return ground
 }
 
 function coilCharged(w: GameWorld, e: Actor) {
@@ -973,7 +1023,8 @@ export function rescueGrapple(w: GameWorld, e: Actor, target: Actor) {
 // OpenTopped infantry keep scanning while their transport moves. At first
 // contact they use their own unmodified scan range, then the extra range
 // applies to a target already acquired. The vehicle has a separate trigger.
-export function mountedGuns(w: GameWorld, e: Actor, area: () => Vicinity) {
+export function mountedGuns(w: GameWorld, e: Actor, area: () => Vicinity, policy: TargetingPolicy) {
+  const { preferAir } = policy
   const s = service(e),
     order = e.parts.order
   if (
@@ -996,14 +1047,17 @@ export function mountedGuns(w: GameWorld, e: Actor, area: () => Vicinity) {
         tagged(w.rules, e.type, 'opportunity') &&
         !tagged(w.rules, e.type, 'manual-fire')
       ) {
-        target = opportunityTarget(w, e, area, load, undefined, at)
+        target = opportunityTarget(w, e, area, policy, load, undefined, at)
         s.scanAfter = w.tick + (target ? 1 : 6)
       }
       return { load, target, choice: target && chooseGun(w, e, target, load) }
     }
     const rider = s.passengers[load.seat]!
     const state = (rider.gun ??= { readyAt: 0, fireAt: null, burst: 0, heat: 0, lastTarget: 0 })
-    const distance = (v: Actor) => distanceSquared(at, nearActor(w, at, v))
+    const distance = (v: Actor) =>
+      preferAir
+        ? targetDistanceSquared(w, at, v, nearActor(w, at, v))
+        : distanceSquared(at, nearActor(w, at, v))
     const scan = maximumRange(w, load) - load.bonus
     const valid = (v: Actor, manual = false) => {
       const gun = chooseGun(w, e, v, load)
@@ -1028,14 +1082,33 @@ export function mountedGuns(w: GameWorld, e: Actor, area: () => Vicinity) {
     }
     let target = commanded
     let choice = target && valid(target, !s.automatic)
-    if (!choice && !s.sleeping) {
-      target = state.lastTarget ? w.get(state.lastTarget) : undefined
-      choice =
-        target && engages(w, e, target) && canSee(w, e.owner, target, e, area) ? valid(target) : undefined
-      if (!choice && w.tick >= (state.scanAt ?? 0)) {
+    // A ground order steers the transport. Each occupant can still
+    // cover it independently. Honour force-fire and finish a salvo.
+    const watch =
+      preferAir && !choice?.air && !(order.kind === 'attack' && order.force) && watchesAir(w, load)
+    if ((!choice || watch) && !s.sleeping) {
+      const last = state.lastTarget ? w.get(state.lastTarget) : undefined
+      if (
+        last &&
+        (!choice || airborne(w, last)) &&
+        engages(w, e, last) &&
+        combatContact(w, e, last, area, policy, 'track')
+      ) {
+        const previous = valid(last)
+        if (previous) {
+          target = last
+          choice = previous
+        }
+      }
+      const switchToAir = watch && !choice?.air && !state.burst && state.fireAt === null
+      if ((!choice || switchToAir) && w.tick >= (state.scanAt ?? 0)) {
         state.scanAt = w.tick + 5
-        target = opportunityTarget(w, e, area, load, scan, at)
-        choice = target && valid(target)
+        const contact = opportunityTarget(w, e, area, policy, load, scan, at, !!choice)
+        const gun = contact && valid(contact)
+        if (gun || !choice) {
+          target = contact
+          choice = gun
+        }
       }
     }
     if (!choice) {
@@ -1125,7 +1198,8 @@ type GuardType = {
   area: boolean
 }
 const guardTypes = new WeakMap<ReadRules, Map<string, GuardType>>()
-export function acquire(w: GameWorld, grids: Map<number, Network>) {
+export function acquire(w: GameWorld, grids: Map<number, Network>, policy: TargetingPolicy) {
+  const { preferAir } = policy
   const currentGrid = (owner: number) => grids.get(owner)!
   let types = guardTypes.get(w.rules)
   if (!types) {
@@ -1201,6 +1275,7 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
     if (s.deployment && w.tick < s.deployment.ready) continue
     if (s.walk?.shift || s.yielding || s.sleeping || (s.parked && !d.jumpjet) || order.kind === 'bombard')
       continue
+    let trackingGround = false
     if (order.kind === 'attack') {
       const target = w.get(order.target)
       if (
@@ -1211,13 +1286,28 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
           ((s.guard || defends(w, target, e)) && engages(w, e, target))) &&
         attackAllowed(w, e, target) &&
         weaponChoice(w, e, target) &&
-        canSee(w, e.owner, target, e, area, order.force)
-      )
-        continue
-      if ((!target || service(target).infected || s.goal.endsWith(':fire')) && finishApproach(w, e))
-        continue
-      stop(e)
-      s.blocked = 0
+        combatContact(w, e, target, area, policy, 'track', order.force)
+      ) {
+        // Reconsider a *guard* contact without interrupting an explicit
+        // order, a wind-up or an in-flight burst. Retain the current
+        // contact and its mission timers if no air target can be hit.
+        if (
+          !preferAir ||
+          !s.automatic ||
+          order.force ||
+          s.burst ||
+          e.parts.weapon.fireAt !== null ||
+          (w.tick + e.id) % 5 ||
+          airborne(w, target)
+        )
+          continue
+        trackingGround = true
+      } else {
+        if ((!target || service(target).infected || s.goal.endsWith(':fire')) && finishApproach(w, e))
+          continue
+        stop(e)
+        s.blocked = 0
+      }
     }
     if (s.wing || s.sortie) continue
     if (advance && e.parts.order.kind === 'idle') navigate(e, advance.target)
@@ -1256,19 +1346,20 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       unit.tags.includes('charger') && !advance && !s.plan && s.chaosUntil <= w.tick
         ? adjacentCoil(w, e, area)
         : undefined
-    if (s.scanAfter > w.tick && !coil) continue
+    if (!trackingGround && s.scanAfter > w.tick && !coil) continue
     const areaGuard = s.guard && w.rules.strategy?.timing?.areaGuardRate
     const post = s.passengers.length && infantryPost(w.rules, e.type)
     const guardRate =
       areaGuard ||
       ((s.bunker || post) && w.rules.strategy?.timing?.guardRate) ||
       (d.turretRate && unit.tags.includes('antiair') && w.rules.strategy?.timing?.guardRate)
-    s.scanAfter = w.tick + (guardRate ? guardRate + w.random.below('weapon:air-watch', 3) : 5)
+    if (!trackingGround)
+      s.scanAfter = w.tick + (guardRate ? guardRate + w.random.below('weapon:air-watch', 3) : 5)
     // BuildingClass keeps scanning while Guard waits for its own
     // mission timer. A scan on the guard tick is consumed next time.
     const watch =
       guardRate && !s.bunker && !areaGuard && building(d) && w.rules.strategy?.timing?.guardAARate
-    if (watch) {
+    if (watch && !trackingGround) {
       let pulse = s.guardAt ?? w.tick
       if (pulse < w.tick - 2 * guardRate) pulse = w.tick
       while (pulse <= w.tick) pulse += watch + w.random.below('guard:mission', 3)
@@ -1293,9 +1384,11 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       set = chassis ?? null
     }
     if (!set) {
-      delete s.guard
+      if (!trackingGround) delete s.guard
       continue
     }
+    const watchAir = preferAir && watchesAir(w, set)
+    if (trackingGround && !watchAir) continue
     const p = center(w.rules, e)
     const behavior = stance(w, e)
     const driver = s.bunker ? s.passengers[0]?.type : undefined
@@ -1340,6 +1433,7 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
             ),
           )
     let best: Actor | null = null,
+      bestAir = false,
       score = Infinity,
       reservation = ''
     const nearby = hunt ? contestants : area().near(p, Math.floor(reach / CELL))
@@ -1351,6 +1445,8 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
         !engages(w, e, target)
       )
         continue
+      const air = watchAir && airborne(w, target)
+      if (!air && (bestAir || trackingGround)) continue
       const weight = targetWeight(w, target, d.vhpScan)
       if (!weight) continue
       const targetAt = nearActor(w, p, target)
@@ -1358,7 +1454,7 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
         continue
       const dist = targetDistanceSquared(w, tankOrigin ?? p, target, targetAt)
       if (
-        dist > score * weight ||
+        ((!air || bestAir) && dist > score * weight) ||
         dist > reach ** 2 ||
         (scanLimit !== undefined &&
           (building(d) && airborne(w, target) ? dist > scanLimit ** 2 : dist >= scanLimit ** 2)) ||
@@ -1369,7 +1465,8 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
       const defended = defends(w, target, e)
       if (!defended && !(s.guard && target.owner)) continue
       const priority = dist / weight + (defended ? 0 : 1e14)
-      if (priority > score || (priority === score && best && target.id >= best.id)) continue
+      const worse = priority > score || (priority === score && best && target.id >= best.id)
+      if (worse && (!air || bestAir)) continue
       const choice = choose(w, e, target, set)
       if (!choice || !automaticTarget(w, e, target, choice) || dist < choice.meta.minimum ** 2) continue
       const max =
@@ -1381,11 +1478,15 @@ export function acquire(w: GameWorld, grids: Map<number, Network>) {
             ? Math.max(choice.range, unit.sight * CELL)
             : choice.range
       if (dist > Math.max(max, anticipate) ** 2 || (hold && dist > choice.range ** 2)) continue
-      if (!canSee(w, e.owner, target, e, area)) continue
+      const inAirRange = air && choice.air && dist <= choice.range ** 2
+      if (!inAirRange && (trackingGround || bestAir || worse)) continue
+      if (!combatContact(w, e, target, area, policy, 'scan')) continue
+      bestAir = inAirRange
       score = priority
       best = target
       reservation = choice.id
     }
+    if (!best && trackingGround) continue
     if (!best && coil) best = coil
     if (!best && s.guard && (!areaGuard || s.plan)) delete s.guard
     if (best) {

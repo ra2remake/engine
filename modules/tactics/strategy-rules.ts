@@ -1055,6 +1055,7 @@ export function parseMatch(map: Board, d: Record<string, unknown>, rules: Strate
     ...(options.trainCrate !== undefined ? { trainCrate: flag(options.trainCrate) } : {}),
     ...(options.crateHouses !== undefined ? { crateHouses: ids(options.crateHouses) } : {}),
     ...(options.soloCrates !== undefined ? { soloCrates: flag(options.soloCrates) } : {}),
+    ...(options.campaignSight !== undefined ? { campaignSight: flag(options.campaignSight) } : {}),
     ...(options.underDeck
       ? {
           underDeck: Object.fromEntries(

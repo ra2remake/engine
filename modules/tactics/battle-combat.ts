@@ -69,6 +69,8 @@ import {
   targetDistanceSquared,
   opportunityTarget,
   mountedGuns,
+  combatContact,
+  type TargetingPolicy,
 } from './targeting.js'
 import {
   footprint,
@@ -145,6 +147,7 @@ function fire(
   currentGrid: (owner: number) => Network,
   area: () => Vicinity,
   legacyNavalAim: boolean,
+  policy: TargetingPolicy,
   mount?: NonNullable<ReturnType<typeof mountedGuns>>[number],
 ): Shell | undefined {
   const { order } = e.parts,
@@ -181,7 +184,7 @@ function fire(
     !def.tags.includes('manual-fire') &&
     s.scanAfter <= w.tick
   ) {
-    target = opportunityTarget(w, e, area, undefined, undefined, moving)
+    target = opportunityTarget(w, e, area, policy, undefined, undefined, moving)
     // Keep tracking through the pivot instead of pointing the turret
     // back along the route between scans.
     const tracking = d.group === 'vehicle'
@@ -192,7 +195,7 @@ function fire(
   // locally with its primary. A guard shot must never move the disc.
   if (!mount && s.flight?.disc?.arrived && target && service(target).siphon?.source === e.id) {
     if (w.tick < s.scanAfter || w.tick < state.readyAt) return
-    target = opportunityTarget(w, e, area)
+    target = opportunityTarget(w, e, area, policy)
     if (!target) {
       s.scanAfter =
         w.tick + (w.rules.strategy!.timing!.guardRate ?? 27) + w.random.below('weapon:disc-scan', 3)
@@ -289,7 +292,8 @@ function fire(
     dist < choice.meta.minimum ** 2 ||
     (target && !attackAllowed(w, e, target)) ||
     !operational(w, e, currentGrid) ||
-    (target && !canSee(w, e.owner, target, e, area, order.kind === 'attack' && order.force))
+    (target &&
+      !combatContact(w, e, target, area, policy, 'track', order.kind === 'attack' && order.force))
   ) {
     if (s.structuralBeam) delete s.structuralBeam
     if (s.prismHelpers) delete s.prismHelpers
@@ -1457,22 +1461,25 @@ export function defeatHouse(w: GameWorld, owner: number, keepWalls: boolean) {
   } while (removed)
 }
 
-export const battleCombat: System<Tactics> = {
-  id: 'combat:resolve',
-  version: 'battle-9',
-  after: ['grid:move'],
-  update: resolveCombat(false),
+// A read-only replay needs the original sequence of shots, even when
+// both the old and current system use exactly the same snapshot layout.
+export function battleCombat(legacyNavalAim: boolean, policy: TargetingPolicy): System<Tactics> {
+  const version = policy.preferAir
+    ? legacyNavalAim
+      ? 'battle-10-land'
+      : 'battle-10'
+    : legacyNavalAim
+      ? 'battle-8'
+      : 'battle-9'
+  return {
+    id: 'combat:resolve',
+    version: policy.combatSight ? version + '-contact' : version,
+    after: ['grid:move'],
+    update: resolveCombat(legacyNavalAim, policy),
+  }
 }
 
-// The snapshot layout is unchanged. A read-only replay still needs
-// the exact original firing sequence for each recorded checkpoint.
-export const legacyBattleCombat: System<Tactics> = {
-  ...battleCombat,
-  version: 'battle-8',
-  update: resolveCombat(true),
-}
-
-function resolveCombat(legacyNavalAim: boolean) {
+function resolveCombat(legacyNavalAim: boolean, policy: TargetingPolicy) {
   return (w: GameWorld) => {
     // No impacts occur until the firing pass has finished. The power
     // grid is invariant throughout it and idle armies need no survey.
@@ -1514,10 +1521,10 @@ function resolveCombat(legacyNavalAim: boolean) {
             !(tagged(w.rules, e.type, 'opportunity') && spec(w, e).group === 'vehicle'))
         )
           returnTurret(w, e)
-        const mounts = order.kind === 'bombard' ? undefined : mountedGuns(w, e, spotters)
+        const mounts = order.kind === 'bombard' ? undefined : mountedGuns(w, e, spotters, policy)
         if (mounts) {
           for (const mount of mounts) {
-            const shot = fire(w, e, currentGrid, spotters, legacyNavalAim, mount)
+            const shot = fire(w, e, currentGrid, spotters, legacyNavalAim, policy, mount)
             if (shot) w.globals.shots.push(shot)
           }
           continue
@@ -1530,7 +1537,7 @@ function resolveCombat(legacyNavalAim: boolean) {
           !e.parts.service?.structuralBeam
         )
           continue
-        let shot = fire(w, e, currentGrid, spotters, legacyNavalAim)
+        let shot = fire(w, e, currentGrid, spotters, legacyNavalAim, policy)
         if (shot) {
           w.globals.shots.push(shot)
           if (
@@ -1539,7 +1546,7 @@ function resolveCombat(legacyNavalAim: boolean) {
           ) {
             const count = w.rules.strategy!.weapons[shot.weapon]!.burst
             for (let n = 1; n < count && e.parts.service.burst; n++) {
-              shot = fire(w, e, currentGrid, spotters, legacyNavalAim)
+              shot = fire(w, e, currentGrid, spotters, legacyNavalAim, policy)
               if (!shot) break
               w.globals.shots.push(shot)
             }

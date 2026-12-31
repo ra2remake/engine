@@ -1,7 +1,7 @@
 import { refreshSensors } from './detection.js'
 import { infantryOffset } from './walking.js'
 import { infantryPost } from './garrison.js'
-import { planning } from './planning.js'
+import { legacyPlanning, planning } from './planning.js'
 import { exploration, explore } from './visibility.js'
 import { check } from '../../packages/contracts/data.js'
 import type { Setup } from '../../packages/simulation/world.js'
@@ -21,8 +21,8 @@ import {
 
 import { productionSettlement } from './production.js'
 import { operations } from './operations.js'
-import { battleCombat, legacyBattleCombat } from './battle-combat.js'
-import { legacyNavigation, navigation } from './navigation.js'
+import { battleCombat } from './battle-combat.js'
+import { navigation } from './navigation.js'
 import {
   building,
   initializeEconomy,
@@ -35,6 +35,19 @@ import {
 } from './base.js'
 import { validate } from './validation.js'
 
+// Each entry marks the first rule absent from that generation of replays.
+// Keep the original three boolean arguments working for older tools.
+export const tacticsRevisions = [
+  'navalAim',
+  'minerTraffic',
+  'persistentWalls',
+  'airPriority',
+  'bonusPricing',
+  'workerSteps',
+  'infantryShifts',
+  'combatSight',
+] as const
+
 export function tacticsSetup(
   content: { rules: Rules; lock: { simulationHash: string } },
   registry = content.rules.triggerFingerprint === siteTriggers.fingerprint
@@ -42,11 +55,14 @@ export function tacticsSetup(
     : content.rules.strategy
       ? battleTriggers
       : standardTriggers,
-  legacyNavalAim = false,
-  legacyMiners = legacyNavalAim,
-  legacyWalls = legacyMiners,
-): Setup<Tactics> {
+  before: boolean | (typeof tacticsRevisions)[number] = false,
+  legacyMiners = before === true || before === 'navalAim' || before === 'minerTraffic',
+  legacyWalls = legacyMiners || before === 'persistentWalls',
+): Setup<Tactics> & { bonusPricing: boolean } {
   check(content.rules.triggerFingerprint === registry.fingerprint, 'TRIGGER_REGISTRY_MISMATCH')
+  const legacyNavalAim = before === true || before === 'navalAim'
+  const legacyAirTargets = legacyWalls || before === 'airPriority'
+  const legacyBonusPrice = legacyAirTargets || before === 'bonusPricing'
   // Land-only rules have no moving naval gun. Their existing saves,
   // live sessions and films can retain exactly the same identity.
   const navalAim =
@@ -65,15 +81,38 @@ export function tacticsSetup(
     !legacyWalls &&
     !!content.rules.strategy?.timing &&
     Object.values(content.rules.units).some((u) => u.tags.includes('wall'))
+  const preferAir =
+    !legacyAirTargets &&
+    !!content.rules.strategy?.timing &&
+    Object.values(content.rules.strategy.weapons).some((gun) => gun.air)
+  const bonusPricing =
+    !legacyBonusPrice &&
+    !!content.rules.strategy?.timing &&
+    Object.values(content.rules.strategy.products).some((d) => d.bonus)
+  const workerSteps =
+    !legacyBonusPrice &&
+    before !== 'workerSteps' &&
+    !!content.rules.strategy?.timing?.slaveMiner &&
+    Object.values(content.rules.units).some((u) => u.tags.includes('worker'))
+  const infantryShifts =
+    (before === false || before === 'combatSight') &&
+    !legacyWalls &&
+    !!content.rules.strategy?.timing &&
+    Object.values(content.rules.strategy.products).some((d) => d.group === 'infantry')
+  const targeting = {
+    preferAir,
+    combatSight: !legacyWalls && before === false && !!content.rules.strategy?.timing,
+  }
   return {
+    bonusPricing,
     rules: content.rules,
     systems: content.rules.strategy
       ? [
           validate,
-          planning,
-          operations,
-          minerTraffic ? navigation : legacyNavigation,
-          navalAim ? battleCombat : legacyBattleCombat,
+          bonusPricing ? planning : legacyPlanning,
+          operations(targeting, workerSteps),
+          navigation(minerTraffic, infantryShifts),
+          battleCombat(!navalAim, targeting),
           triggerSystem(registry),
           productionSettlement,
           persistentWalls ? battleVictory : legacyBattleVictory,

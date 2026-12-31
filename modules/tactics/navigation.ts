@@ -770,19 +770,22 @@ export const navigationCommands = {
   'order:advance': order,
   'order:follow': order,
 }
-export const navigation: System<Tactics> = {
-  id: 'grid:move',
-  version: 'battle-10',
-  after: ['strategy:orders'],
-  update: resolveNavigation(true),
-}
-export const legacyNavigation: System<Tactics> = {
-  ...navigation,
-  version: 'battle-9',
-  update: resolveNavigation(false),
+export function navigation(keepMinerLane: boolean, checkShifts: boolean): System<Tactics> {
+  return {
+    id: 'grid:move',
+    version: checkShifts
+      ? keepMinerLane
+        ? 'battle-11'
+        : 'battle-11-foot'
+      : keepMinerLane
+        ? 'battle-10'
+        : 'battle-9',
+    after: ['strategy:orders'],
+    update: resolveNavigation(keepMinerLane, checkShifts),
+  }
 }
 
-function resolveNavigation(keepMinerLane: boolean) {
+function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
   return (w: GameWorld) => {
     moves.delete(w)
     let occupation: Occupation | undefined
@@ -991,7 +994,11 @@ function resolveNavigation(keepMinerLane: boolean) {
         const slots = [2, 3, 4].filter(
           (slot) =>
             slot !== s.subcell &&
-            occupation!.infantrySlot(p, slot) === slot &&
+            // A walking preference falls back to the requested slot on a full
+            // cell. A shift books it immediately, so it must really be free.
+            (checkShifts
+              ? occupation!.spawnSlot(p, e.owner, slot)
+              : occupation!.infantrySlot(p, slot)) === slot &&
             distanceSquared(standingPoint(p, infantryOffset(slot)), end.at) <= end.range ** 2,
         )
         if (slots.length) {

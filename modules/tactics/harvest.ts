@@ -751,6 +751,7 @@ function harvest(
   m: Extract<Mission, { kind: 'gather' }>,
   reserved: Map<number, number>,
   search: DepositSearch,
+  workerSteps: boolean,
 ) {
   const p = position(e),
     s = service(e),
@@ -888,7 +889,25 @@ function harvest(
     s.workAt = w.tick + 30
     return
   }
-  if (manager) requestDig(w, e, m, manager)
+  if (manager) {
+    // Cancelling a step can leave the worker physically in the neighbouring
+    // cell. If its next ore claim is the cell it still occupies, navigate()
+    // has no edge to traverse and the manager will never see it arrive.
+    // Walk back to the reserved subcell using the ordinary infantry stride.
+    if (
+      workerSteps &&
+      s.walk &&
+      !s.walk.shift &&
+      e.parts.order.kind === 'idle' &&
+      !e.parts.motor.next &&
+      same(p, m.target) &&
+      !same(workerCell(e), p)
+    ) {
+      s.walk.slot = s.subcell
+      s.walk.shift = true
+    }
+    requestDig(w, e, m, manager)
+  }
   if (!same(p, m.target)) {
     navigate(e, m.target)
     if (rules.timing?.dockRequestDelay && !d.harvestRate && m.phase !== 'loading') {
@@ -1066,7 +1085,7 @@ function workforce(w: GameWorld, e: Actor, search: DepositSearch) {
   }
 }
 
-export function economy(w: GameWorld) {
+export function economy(w: GameWorld, workerSteps: boolean) {
   fieldGrowth(w)
   const search = DepositSearch.forPhase(w)
   const reserved = new Map<number, number>()
@@ -1170,7 +1189,8 @@ export function economy(w: GameWorld) {
         if ((host.buildUntil ?? 0) > w.tick) continue
       }
     }
-    if (s.frozenUntil <= w.tick && !s.yielding && m?.kind === 'gather') harvest(w, e, m, reserved, search)
+    if (s.frozenUntil <= w.tick && !s.yielding && m?.kind === 'gather')
+      harvest(w, e, m, reserved, search, workerSteps)
   }
 }
 

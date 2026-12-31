@@ -1,5 +1,6 @@
 import { check, identifier, integer, record } from '../packages/contracts/data.js'
 import { defaultColors } from './bridge.js'
+import type { Point } from '../modules/tactics/api.js'
 import type { SeatSettings } from './network.js'
 
 // Maps use one-based palette and spawn numbers, matching the editor.
@@ -136,11 +137,77 @@ export function lockedSeat(rule?: SeatRule): Partial<SeatSettings> {
   }
 }
 
+// Draw a few ordinary legal layouts and prefer the most compact teams.
+// Keep a quarter of the original draws untouched, including distant allies.
+// A separate stream leaves teams, colours and countries exactly as rolled.
+export function alliedStarts(
+  positions: readonly number[],
+  teams: readonly number[],
+  random: readonly boolean[],
+  starts: readonly Point[],
+  seed: number,
+  problemSlot = 0,
+): number[] {
+  let best = positions.slice()
+  if (!random.some(Boolean) || !teams.some((t, i) => t > 0 && teams.indexOf(t) < i)) return best
+  const fixed = new Set(positions.filter((_, i) => !random[i]))
+  const pool = starts
+    .map((_, i) => i)
+    .filter((i) => !fixed.has(i) && (i !== problemSlot - 1 || positions.length === starts.length))
+  if (pool.length < 2 || positions.some((p) => !starts[p])) return best
+  let state = (seed ^ 0x93ac2f57) >>> 0
+  function draw() {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0
+    return state / 4294967296
+  }
+  // Mix even neighbouring seeds before deciding whether to keep the roll.
+  draw()
+  draw()
+  if (draw() < 0.25) return best
+  const score = (layout: readonly number[]) => {
+    let total = 0
+    for (const [i, slot] of layout.entries()) {
+      const team = teams[i]
+      if (!team) continue
+      const a = starts[slot]!
+      let sum = 0,
+        count = 0,
+        friend = Infinity,
+        enemy = Infinity
+      for (const [j, other] of layout.entries()) {
+        if (i === j) continue
+        const b = starts[other]!
+        const d = (a.x - b.x) ** 2 + (a.y - b.y) ** 2
+        if (teams[j] === team) {
+          sum += d
+          count++
+          friend = Math.min(friend, d)
+        } else enemy = Math.min(enemy, d)
+      }
+      if (count) total += sum / count + Math.max(0, friend - enemy)
+    }
+    return total
+  }
+  let value = score(best)
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const available = pool.slice()
+    const candidate = positions.map((p, i) =>
+      random[i] ? available.splice(Math.floor(draw() * available.length), 1)[0]! : p,
+    )
+    const next = score(candidate)
+    if (next < value) {
+      value = next
+      best = candidate
+    }
+  }
+  return best
+}
+
 // Random choices stay in the room. The resolved roster is recorded in the
 // launch so reconnecting, saving and replaying never repeat a random draw.
 export function resolveSeats(
   seats: readonly SeatSettings[],
-  entry: { players: number; problemSlot?: number; lobby?: LobbyRules },
+  entry: { players: number; problemSlot?: number; lobby?: LobbyRules; starts?: readonly Point[] },
   countries: Readonly<Record<string, string>>,
   seed: number,
   ids?: readonly number[],
@@ -194,6 +261,17 @@ export function resolveSeats(
   if (count > 1 && result.every((s) => s.team === result[0]!.team)) {
     const i = seats.findLastIndex((s) => s.team === -1)
     if (i >= 0) result[i]!.team = pick(teams.filter((t) => t !== result[0]!.team))
+  }
+  if (entry.starts && entry.starts.length === entry.players) {
+    const positions = alliedStarts(
+      result.map((s) => s.position),
+      result.map((s) => s.team),
+      seats.map((s) => s.position === -1),
+      entry.starts,
+      seed,
+      entry.problemSlot,
+    )
+    for (const [i, p] of positions.entries()) result[i]!.position = p
   }
   return result
 }

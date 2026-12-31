@@ -817,11 +817,11 @@ function bridgeReports() {
     return damage
   }
 }
-function context(rules: Rules, survey?: ReturnType<typeof surveys>) {
+function context(rules: Rules, survey?: ReturnType<typeof surveys>, bonusPricing = true) {
   return {
     poses: [] as Combat[],
     batches: new WeakMap<readonly BuildJob[], BuildJob[]>(),
-    catalogue: catalogue(rules),
+    catalogue: catalogue(rules, bonusPricing),
     coverage: coverage(rules.map.width, rules.map.height),
     interference: interference(),
     bridges: bridgeReports(),
@@ -838,9 +838,9 @@ function context(rules: Rules, survey?: ReturnType<typeof surveys>) {
 
 // A projector belongs to a single match. Old published data are never
 // used as scratch space, even on a late grant or seat change.
-export function createObserver(rules: Rules) {
+export function createObserver(rules: Rules, bonusPricing = true) {
   const survey = surveys(rules.map.width)
-  const seats = context(rules, survey)
+  const seats = context(rules, survey, bonusPricing)
   const types: ChartTypes | undefined = Object.isFrozen(rules) ? new Map() : undefined
   let audience: ReturnType<typeof context> | undefined
   let followers: ReturnType<typeof context> | undefined
@@ -879,9 +879,9 @@ export function createObserver(rules: Rules) {
   }
   const read = (s: State, player: number, frame?: FrameResult, overview = false, inspect = false) => {
     const cache = overview
-      ? (audience ??= context(rules, survey))
+      ? (audience ??= context(rules, survey, bonusPricing))
       : inspect
-        ? (followers ??= context(rules, survey))
+        ? (followers ??= context(rules, survey, bonusPricing))
         : seats
     if (frame && Object.isFrozen(frame) && frame.nextTick === s.nextTick && s.players.length > 1) {
       if (cache.publication?.frame !== frame || !cache.publication.source.has(s)) {

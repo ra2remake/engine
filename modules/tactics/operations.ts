@@ -45,7 +45,7 @@ import {
 import type { Network } from './base.js'
 import { detach, effect, injure } from './combat.js'
 import { owned, point, production, productionCommands } from './production.js'
-import { acquire, canSee, rank } from './targeting.js'
+import { acquire, canSee, rank, type TargetingPolicy } from './targeting.js'
 import { approach, economy, navigate, ApproachTraffic } from './harvest.js'
 import { chargeKey, launch, resetCharge, specials } from './specials.js'
 
@@ -751,9 +751,11 @@ export const operationCommands = {
   'order:return': order,
   'order:special': launch,
 }
-export const operations: System<Tactics> = {
+export const operations = (targeting: TargetingPolicy, workerSteps: boolean): System<Tactics> => ({
   id: 'strategy:orders',
-  version: '12',
+  version: String(
+    12 + Number(targeting.preferAir) + 2 * Number(workerSteps) + 4 * Number(targeting.combatSight),
+  ),
   after: ['strategy:plans'],
   update(w) {
     if (w.rules.map.match?.front) updateFront(w)
@@ -761,7 +763,7 @@ export const operations: System<Tactics> = {
     statuses(w, grids)
     production(w, grids)
     allocatePads(w)
-    economy(w)
+    economy(w, workerSteps)
     chargeAbilities(w, grids)
     const traffic = new ApproachTraffic()
     const policy = w.rules.strategy!
@@ -829,6 +831,6 @@ export const operations: System<Tactics> = {
         y: Math.min(w.rules.map.height - 1, Math.max(0, Math.round(y))),
       }
     }
-    acquire(w, grids)
+    acquire(w, grids, targeting)
   },
-}
+})

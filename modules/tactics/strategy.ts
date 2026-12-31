@@ -545,6 +545,7 @@ export interface MatchOptions {
   crates: boolean
   cratePlayers?: number
   computerPlayers?: number[]
+  campaignSight?: boolean
   flightEdge?: Point & { length: number }
   truckCrate?: boolean
   trainCrate?: boolean
