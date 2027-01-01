@@ -20,6 +20,10 @@ export function briefing(rules: ReadRules) {
   // Small, content-only scenarios can omit the economy and skirmish layer.
   const empty: Record<string, never> = {}
   return {
+    // Public scenario identity and setup options, independent of slot order.
+    mapId: rules.map.id,
+    startingCredits: match?.credits ?? 0,
+    redeploy: match?.redeploy !== false,
     guns: rules.weapons,
     weapons: strategy?.weapons ?? empty,
     obstacles: Object.keys(match?.obstacles ?? empty).map(Number),
