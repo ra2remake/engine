@@ -3,6 +3,7 @@ import { CELL } from './model.js'
 import type { Point, ReadRules } from './model.js'
 
 type Zones = ReturnType<typeof labelRegions>
+type Barriers = Iterable<number> & { readonly size: number }
 
 // Static regions are independent of occupied cells. They cheaply reject an
 // island on the far side of a channel before starting a dynamic A* search.
@@ -12,10 +13,49 @@ export function regions(
   levels: readonly string[] | undefined,
   movement: string,
   diagonal: boolean,
-  blocked?: ReadonlySet<number>,
+  blocked?: Barriers,
   bases?: Readonly<Record<number, string>>,
 ) {
   return labelRegions(terrainIndex(tiles, terrain, levels, movement, diagonal, bases), blocked)
+}
+
+// A bounded, single-surface survey for placement and local traffic.
+// Positions and obstacle tests stay in map coordinates. Do not construct
+// a temporary map, a Set of its obstacles and a second copy of its rows.
+export function localRegions(
+  tiles: readonly string[],
+  terrain: ReadRules['terrain'],
+  levels: readonly string[] | undefined,
+  movement: string,
+  diagonal: boolean,
+  from: Point,
+  radius: number,
+  blocked: (x: number, y: number) => boolean,
+) {
+  const left = Math.max(0, from.x - radius),
+    top = Math.max(0, from.y - radius)
+  const width = Math.min(tiles[0]!.length, from.x + radius + 1) - left
+  const height = Math.min(tiles.length, from.y + radius + 1) - top
+  const stride = width + 2,
+    plane = stride * (height + 2)
+  const zone = new Int32Array(plane)
+  const alt = levels && movement !== 'air' ? new Uint8Array(plane) : null
+  let flat = true
+  for (let y = 0; y < height; y++) {
+    const row = tiles[top + y]!,
+      heights = levels?.[top + y]
+    let k = (y + 1) * stride + 1
+    for (let x = left; x < left + width; x++, k++) {
+      if (!terrain[row[x]!]![movement] || blocked(x, top + y)) continue
+      zone[k] = -1
+      if (alt) {
+        alt[k] = parseInt(heights![x]!, 32)
+        if (alt[k]! > 1) flat = false
+      }
+    }
+  }
+  const at = fillRegions(zone, width, height, diagonal, flat ? null : alt, false, plane, stride).at
+  return (p: Point) => at({ x: p.x - left, y: p.y - top })
 }
 
 // Terrain and ramps are immutable. Reapply a seat's known broken bridges
@@ -64,9 +104,8 @@ function terrainIndex(
   }
 }
 
-function labelRegions(map: ReturnType<typeof terrainIndex>, blocked?: ReadonlySet<number>) {
+function labelRegions(map: ReturnType<typeof terrainIndex>, blocked?: Barriers) {
   const { width, height, cells, diagonal, dual, plane, stride } = map
-  const size = cells.length
   const zone = new Int32Array(cells)
   // Adjacent deck selection uses heights even when the destination
   // is impassable. Preserve the zero height of a removed cell.
@@ -81,6 +120,20 @@ function labelRegions(map: ReturnType<typeof terrainIndex>, blocked?: ReadonlySe
       // Blocking the road must leave the independent sea lane beneath it.
       if (dual && (base || !cells[k + plane])) alt![k] = 0
     }
+  return fillRegions(zone, width, height, diagonal, alt, dual, plane, stride)
+}
+
+function fillRegions(
+  zone: Int32Array,
+  width: number,
+  height: number,
+  diagonal: boolean,
+  alt: Uint8Array | null,
+  dual: boolean,
+  plane: number,
+  stride: number,
+) {
+  const size = zone.length
   const queue = new Int32Array(size)
   let id = 0
   let limit = 0
@@ -90,25 +143,58 @@ function labelRegions(map: ReturnType<typeof terrainIndex>, blocked?: ReadonlySe
       queue[limit++] = k
     }
   }
+  // Spans give consecutive reads and queue each horizontal run once.
+  // Each row has room for both endpoints, even on a checkerboard.
+  function span(k: number) {
+    while (zone[k - 1] === -1) k--
+    queue[limit++] = k
+    do zone[k++] = id
+    while (zone[k] === -1)
+    queue[limit++] = k - 1
+    return k
+  }
+  function scan(first: number, last: number) {
+    for (let k = first; k <= last; k++) if (zone[k] === -1) k = span(k)
+  }
   for (let seed = stride; seed < size - stride; seed++) {
     if (zone[seed] !== -1) continue
-    queue[0] = seed
-    zone[seed] = ++id
-    limit = 1
+    id++
     // A legal diagonal requires both side cells to be open. Without
     // cliffs or a lower deck, the two axial steps are always legal too.
     if (!alt) {
-      for (let i = 0; i < limit; i++) {
-        const k = queue[i]!
+      limit = 0
+      span(seed)
+      for (let i = 0; i < limit; i += 2) {
+        const left = queue[i]!,
+          right = queue[i + 1]!
+        scan(left - stride, right - stride)
+        scan(left + stride, right + stride)
+      }
+      continue
+    }
+    queue[0] = seed
+    zone[seed] = id
+    limit = 1
+    for (let index = 0; index < limit; index++) {
+      const k = queue[index]!
+      // Most of an elevated map still consists of level stretches. If
+      // all four axial steps stay on this floor, a legal diagonal can
+      // also be taken in two steps through either of its required sides.
+      // Keep the full layer test around ramps and under raised bridges.
+      const z = alt[k]!
+      if (
+        k < plane &&
+        z === alt[k - 1] &&
+        z === alt[k + 1] &&
+        z === alt[k - stride] &&
+        z === alt[k + stride]
+      ) {
         enter(k - 1)
         enter(k + 1)
         enter(k - stride)
         enter(k + stride)
+        continue
       }
-      continue
-    }
-    for (let index = 0; index < limit; index++) {
-      const k = queue[index]!
       for (let dy = -1; dy <= 1; dy++)
         for (let dx = -1; dx <= 1; dx++) {
           const j = dual ? adjacent(k, dy * stride + dx, plane, alt) : k + dy * stride + dx
@@ -152,7 +238,7 @@ export function staticRegions(
   const profiles = new Map<string, Profile>()
   const byMovement = new Map<string, Profile>()
   const types = Object.values(terrain)
-  return (movement: string, blocked?: ReadonlySet<number>) => {
+  return (movement: string, blocked?: Barriers) => {
     let entry = byMovement.get(movement)
     if (!entry) {
       let key = levels && movement !== 'air' ? 'land:' : 'flat:'

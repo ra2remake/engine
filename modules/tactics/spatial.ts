@@ -1,6 +1,6 @@
 import type { Actor, ReadActor, ReadRules, Point } from './model.js'
 import { position, sightOf } from './model.js'
-import { center, level } from './base.js'
+import { center, level, spatialProfile } from './base.js'
 
 interface WindowResult<A> {
   left: number
@@ -12,15 +12,7 @@ interface WindowResult<A> {
 }
 // Resolve product metadata once per distinct type. Only share it between
 // phases for immutable rules. Actor positions and ownership stay live.
-interface Profile {
-  width: number
-  height: number
-  sight: number
-  launcher: boolean
-  satellite: boolean
-  screen: boolean
-  air: boolean
-}
+type Profile = ReturnType<typeof spatialProfile>
 const profiles = new WeakMap<ReadRules, Map<string, Profile>>()
 const size = 8
 const sector = (coordinate: number) => Math.floor(coordinate / size)
@@ -51,6 +43,7 @@ export class Vicinity<A extends ReadActor = Actor> {
   constructor(
     rules: ReadRules,
     private readonly actors: readonly A[],
+    indexed?: readonly { spatial: Profile }[],
   ) {
     this.#stride = Math.ceil(rules.map.width / size)
     this.#rows = Math.ceil(rules.map.height / size)
@@ -59,31 +52,20 @@ export class Vicinity<A extends ReadActor = Actor> {
       types = new Map()
       if (Object.isFrozen(rules)) profiles.set(rules, types)
     }
-    for (const e of actors) {
-      let d = types.get(e.type)
-      if (!d) {
-        const product = rules.strategy!.products[e.type]!,
-          unit = rules.units[e.type]!
-        d = {
-          width: product.width,
-          height: product.height,
-          sight: Math.max(unit.sight, product.sensors, product.detectDisguiseRange ?? 0),
-          launcher: unit.tags.includes('superweapon'),
-          satellite: unit.tags.includes('satellite'),
-          screen: !!product.gapRadius,
-          air: unit.movement === 'air',
-        }
-        types.set(e.type, d)
-      }
+    for (let i = 0; i < actors.length; i++) {
+      const e = actors[i]!
+      let d = indexed ? indexed[i]!.spatial : types.get(e.type)
+      if (!d) types.set(e.type, (d = spatialProfile(rules, e.type)))
       if (d.air || e.parts.service?.lift || e.parts.service?.droppingUntil) this.airUnits.push(e)
       if (e.owner) {
         // Downhill sight can extend past the flat circle toward lower x/y.
         // The exact terrain check still belongs to the viewer.
         const reach = Math.max(d.sight, e.parts.service?.bunker ? sightOf(rules, e) : 0)
-        const extra =
-          actors.length >= 64 && !d.air && rules.map.levels && rules.strategy?.timing
-            ? Math.floor(level(rules, center(rules, e)) / 2)
-            : 0
+        let extra = 0
+        if (actors.length >= 64 && !d.air && rules.map.levels && rules.strategy?.timing) {
+          const tile = d.width === 1 && d.height === 1 ? position(e) : center(rules, e)
+          extra = Math.floor(level(rules, tile) / 2)
+        }
         this.#sight = Math.max(this.#sight, reach + extra)
         if (d.launcher) this.launchers.push(e)
         if (d.satellite) this.satellites.push(e)

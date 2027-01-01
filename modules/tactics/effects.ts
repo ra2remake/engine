@@ -25,6 +25,7 @@ import {
   house,
   nearActor,
   service,
+  facilities,
   spec,
   tagged,
 } from './base.js'
@@ -384,8 +385,11 @@ export function temporal(w: GameWorld, victim: Actor, advance: boolean) {
 export function statuses(w: GameWorld, grids: Map<number, Network>) {
   const eco = w.globals.economy!
   eco.hazards = eco.hazards.filter((h) => h.until > w.tick)
-  const actors = w.roster()
-  for (const e of actors) {
+  const actors = w.roster(),
+    { profiles } = facilities(w)
+  for (let i = 0; i < actors.length; i++) {
+    const e = actors[i]!,
+      profile = profiles[i]!
     if (!w.remains(actors, e)) continue
     const s = service(e)
     if (s.fear) updateFear(w, e)
@@ -406,7 +410,7 @@ export function statuses(w: GameWorld, grids: Map<number, Network>) {
       continue
     }
     if (!e.owner) continue
-    if (tagged(w.rules, e.type, 'robot')) {
+    if (profile.robot) {
       const net = grids.get(e.owner)!
       if (net.low || !net.providers.has('robot-control')) s.disabledUntil = w.tick + 1
     }

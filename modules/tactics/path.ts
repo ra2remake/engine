@@ -29,6 +29,8 @@ export interface Obstacles extends Iterable<number> {
   readonly preferLookup?: boolean
   /** Conservative occupied cells on the padded, single-layer path grid. */
   candidates?(): Uint32Array
+  /** Cells blocked for every mover, a subset of candidates on the same grid. */
+  barriers?(): Uint32Array
   /** A doorway permits a diagonal past a blocked corner, never a stop on it. */
   permitCorner?(key: number): boolean
 }
@@ -116,6 +118,7 @@ export function stepCost(from: Point, to: Point, percent: number, freeStride = f
 // A closed region can prove a destination unreachable only while every
 // exit on its original boundary remains blocked.
 interface Pocket {
+  mark: number
   zone: Uint8Array
   boundary: number[]
 }
@@ -131,7 +134,7 @@ interface Approach {
 // The padded impassable ring makes each expansion a few direct array reads.
 // Indices still increase in row-major order, preserving the tie-break rule.
 // All search state is scratch data. None is consulted before initialization.
-function grid(rules: PathTerrain, movement: string) {
+function terrainCosts(rules: PathTerrain, movement: string) {
   const { width, height, tiles } = rules.map
   const stride = width + 2,
     lower = passages(tiles, rules.map.levels, rules.map.match?.underDeck, movement, rules.terrain),
@@ -192,7 +195,33 @@ function grid(rules: PathTerrain, movement: string) {
     stride,
     prune: flat && rules.map.diagonal,
     uniform: flat && uniform,
-    approaches: regular ? new WeakMap<object, Approach>() : undefined,
+    regular,
+  }
+}
+
+// Immutable map geometry is shared by the seats of one match. Negative
+// proofs and approach costs refer to a seat's reservations, so those
+// stay on its private grid. Never mix the movement tables of two mods.
+type Costs = ReturnType<typeof terrainCosts>
+const tables = new WeakMap<
+  PathTerrain['map'],
+  { terrain: PathTerrain['terrain']; costs: Map<string, Costs> }
+>()
+function grid(rules: PathTerrain, movement: string) {
+  let data: Costs
+  if (Object.isFrozen(rules) && Object.isFrozen(rules.map)) {
+    let shared = tables.get(rules.map)
+    if (!shared || shared.terrain !== rules.terrain) {
+      shared = { terrain: rules.terrain, costs: new Map() }
+      tables.set(rules.map, shared)
+    }
+    const cached = shared.costs.get(movement)
+    data = cached ?? terrainCosts(rules, movement)
+    if (!cached) shared.costs.set(movement, data)
+  } else data = terrainCosts(rules, movement)
+  return {
+    ...data,
+    approaches: data.regular ? new WeakMap<object, Approach>() : undefined,
     pocket: undefined as Pocket | undefined,
     probe: undefined as Pocket | undefined,
   }
@@ -213,7 +242,9 @@ function searchBuffers(size: number) {
   }
 }
 type Buffers = ReturnType<typeof searchBuffers>
-const buffers = new WeakMap<PathTerrain, Buffers>()
+// Generations make scratch independent of both seat and movement type.
+// A nested search still receives private space until the outer one ends.
+const buffers = new WeakMap<PathTerrain['map'], Buffers>()
 
 type Grid = ReturnType<typeof grid>
 const grids = new WeakMap<PathTerrain, Map<string, Grid>>()
@@ -235,16 +266,17 @@ function flood(
   zone: Uint8Array,
   blocked: (key: number) => boolean,
   boundary?: number[],
+  mark = 1,
 ) {
   const queue: number[] = []
   let cursor = 0
   function seed(key: number) {
-    if (!straight[key] || zone[key]) return
+    if (!straight[key] || zone[key]! >= mark) return
     if (blocked(key)) {
-      zone[key] = 2
+      zone[key] = mark + 1
       boundary?.push(key)
     } else {
-      zone[key] = 1
+      zone[key] = mark
       queue.push(key)
     }
   }
@@ -267,11 +299,11 @@ function flood(
     for (let dy = -1; dy <= 1; dy++)
       for (let dx = -1; dx <= 1; dx++) {
         const j = dual ? adjacent(k, dy * stride + dx, plane, levels!) : k + dy * stride + dx
-        if (!straight[j] || zone[j]) continue
+        if (!straight[j] || zone[j]! >= mark) continue
         // Include blocked corners even if a unit could not climb onto them.
         // Opening one may enable a diagonal edge between two other cells.
         if (blocked(j)) {
-          zone[j] = 2
+          zone[j] = mark + 1
           boundary?.push(j)
           continue
         }
@@ -286,7 +318,7 @@ function flood(
             blocked(dual ? adjacent(k, dy * stride, plane, levels!) : k + dy * stride))
         )
           continue
-        zone[j] = 1
+        zone[j] = mark
         if (goal !== undefined) {
           const closer = 2 * (vx * dx + vy * dy) - dx * dx - dy * dy
           if (closer > gain) {
@@ -551,13 +583,20 @@ function isolated(
 ) {
   const { straight } = g
   const pocket = (g.probe ??= {
+    mark: -1,
     zone: new Uint8Array(straight.length),
     boundary: [],
   })
   const { zone, boundary } = pocket
-  zone.fill(0)
+  // A small reverse probe visits a fraction of the map. Assign the
+  // interior and boundary consecutive tags, so a cancelled probe needs
+  // no cleanup and a full clear is needed only once per 127 searches.
+  if (pocket.mark === 253) {
+    zone.fill(0)
+    pocket.mark = 1
+  } else pocket.mark += 2
   boundary.length = 0
-  const search = flood(g, diagonal, zone, busy, boundary)
+  const search = flood(g, diagonal, zone, busy, boundary, pocket.mark)
   for (const target of targets) search.seed(target)
   for (let k = search.next(); k !== undefined; k = search.next()) {
     const joined = visited[k] === stamp
@@ -632,7 +671,7 @@ export function findPath(
   accepts?: (cell: Point) => boolean,
 ): Point[] | null {
   if (!inside(rules.map, from) || !inside(rules.map, to)) return null
-  let work = buffers.get(rules)
+  let work = buffers.get(rules.map)
   const cached = workspace(rules, movement)
   // An occupancy callback can start a second search on this very grid.
   // Only the terrain is safe to share while the outer probe is running.
@@ -642,7 +681,7 @@ export function findPath(
   const size = scratch.straight.length
   if (!work || work.active || work.visited.length < size) {
     const fresh = searchBuffers(size)
-    if (!work?.active) buffers.set(rules, fresh)
+    if (!work?.active) buffers.set(rules.map, fresh)
     work = fresh
   }
   work.active = true
@@ -686,7 +725,7 @@ function route(
   // for long searches. Cache both positive and negative tests while
   // reservations stay fixed for this particular route.
   let indexed = false
-  let candidates: Uint32Array | undefined
+  let candidates: Uint32Array | undefined, barriers: Uint32Array | undefined
   function indexObstacles() {
     for (const key of occupied)
       blocked[dual ? scratch.index(routePoint(width, map.height, key)) : paddedKey(width, key)] = stamp
@@ -695,7 +734,11 @@ function route(
   }
   const free = stamp + 0x80000000
   const busy = (k: number) => {
-    if (candidates && !(candidates[k >>> 5]! & (1 << (k & 31)))) return false
+    if (candidates) {
+      const bit = 1 << (k & 31)
+      if (!(candidates[k >>> 5]! & bit)) return false
+      if (barriers && barriers[k >>> 5]! & bit) return k !== start
+    }
     const mark = blocked[k]!
     if (mark === stamp) return true
     if (indexed || mark === free || k === start) return false
@@ -704,6 +747,15 @@ function route(
     return taken
   }
   const open = (k: number) => !!straight[k] && !busy(k)
+  // A previously sealed district can have thousands of boundary cells.
+  // Use the same conservative filters as a long forward search.
+  function covered(boundary: number[]) {
+    if (boundary.length > indexAfter && occupied.preferLookup) {
+      candidates ??= occupied.candidates?.()
+      if (candidates) barriers ??= occupied.barriers?.()
+    }
+    return boundary.every(busy)
+  }
   // A flying unit can pass beside another plane without sharing its cell.
   // Ground corner restrictions still apply to impassable terrain. Reverse
   // reachability probes below assume both adjacent cells are unoccupied.
@@ -756,17 +808,17 @@ function route(
     !dual &&
     straight[start] &&
     pocket &&
-    pocket.zone[target] &&
-    pocket.zone[start] !== 1 &&
+    pocket.zone[target]! >= pocket.mark &&
+    pocket.zone[start] !== pocket.mark &&
     (!range
-      ? pocket.zone[target] === 1
+      ? pocket.zone[target] === pocket.mark
       : radius <= 4 &&
         Number.isInteger(to.x) &&
         Number.isInteger(to.y) &&
         (approach?.goals ?? destinations(map, to, range, start, open, false)).every(
-          ({ key }) => pocket.zone[key] === 1,
+          ({ key }) => pocket.zone[key] === pocket.mark,
         )) &&
-    pocket.boundary.every(busy)
+    covered(pocket.boundary)
   )
     return null
   if (!range) {
@@ -823,7 +875,10 @@ function route(
       ) {
         // The reverse pass traverses an entire region before any forward
         // expansions. Apply the same broad obstacle filter to that pass.
-        if (!shared.costs && occupied.preferLookup) candidates = occupied.candidates?.()
+        if (!shared.costs && occupied.preferLookup) {
+          candidates = occupied.candidates?.()
+          if (candidates) barriers = occupied.barriers?.()
+        }
         remaining = shared.costs ??= approachCosts(
           scratch,
           queue,
@@ -885,6 +940,7 @@ function route(
       expanded++
       if (expanded === quickProbe && !dual && occupied.preferLookup && !remaining)
         candidates ??= occupied.candidates?.()
+      if (expanded === probeAfter && candidates && !remaining) barriers ??= occupied.barriers?.()
       if (expanded === floodAfter && shared) shared.expensive = true
       if (expanded === indexAt && !indexed) indexObstacles()
       // A goal a few cells away can require a detour around an entire

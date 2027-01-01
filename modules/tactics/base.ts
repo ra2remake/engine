@@ -36,11 +36,14 @@ export const pointKey = (w: GameWorld, p: Point) => cellKey(w.rules.map.width, p
 // replaces the actor. Keep order, and recheck ownership and live component
 // state in each phase (a captured airfield can change sides mid-tick).
 type Facilities = {
+  profiles: Profile[]
   air: Actor[]
   abilities: Actor[]
   refineries: Actor[]
   combatPower: Actor[]
   foundations: Actor[]
+  maxWidth: number
+  maxHeight: number
   screens: Actor[]
 }
 export function hasFoundation(w: GameWorld, e: Actor, d = spec(w, e)) {
@@ -56,21 +59,32 @@ export function facilities(w: GameWorld) {
   const roster = w.roster()
   const cached = facilitiesByRoster.get(roster)
   if (cached) return cached
+  const types = profilesFor(w.rules)
   const sites: Facilities = {
+    profiles: [],
     air: [],
     abilities: [],
     refineries: [],
     combatPower: [],
     foundations: [],
+    maxWidth: 1,
+    maxHeight: 1,
     screens: [],
   }
   for (const e of roster) {
-    const d = spec(w, e)
-    if (hasFoundation(w, e, d)) sites.foundations.push(e)
+    let profile = types.get(e.type)
+    if (!profile) types.set(e.type, (profile = actorProfile(w.rules, e.type)))
+    sites.profiles.push(profile)
+    const d = profile.product
+    if (hasFoundation(w, e, d)) {
+      sites.foundations.push(e)
+      sites.maxWidth = Math.max(sites.maxWidth, d.width)
+      sites.maxHeight = Math.max(sites.maxHeight, d.height)
+    }
     if (d.gapRadius) sites.screens.push(e)
     if (d.special || d.abilityKey) sites.abilities.push(e)
-    if (d.producers.includes('aircraft') || tagged(w.rules, e.type, 'airport-bound')) sites.air.push(e)
-    if (building(d) && !d.worker && tagged(w.rules, e.type, 'refinery')) sites.refineries.push(e)
+    if (profile.airfield) sites.air.push(e)
+    if (profile.refinery) sites.refineries.push(e)
     // Targeting and combat query only power balance, sonar, satellite
     // and robot control. A captured lab can change its grant mid-tick.
     if (
@@ -104,13 +118,14 @@ export function structureAt(w: GameWorld, key: number) {
   return cells.get(key)
 }
 
-export const level = (rules: Pick<PathTerrain, 'map'>, p: Point) =>
-  parseInt(
-    (p.under
-      ? rules.map.match?.underDeck?.[p.y * rules.map.width + p.x]?.[1]
-      : rules.map.levels?.[p.y]?.[p.x]) ?? '0',
-    32,
-  )
+// Map heights are single base-32 digits. Most terrain is below level ten.
+export function level(rules: Pick<PathTerrain, 'map'>, p: Point) {
+  const { map } = rules
+  const digit = p.under ? map.match?.underDeck?.[p.y * map.width + p.x]?.[1] : map.levels?.[p.y]?.[p.x]
+  if (digit === undefined) return 0
+  const height = digit.charCodeAt(0) - 48
+  return height >= 0 && height <= 9 ? height : parseInt(digit, 32)
+}
 // Adjacent interactions stay on the same side of a raised bridge. The
 // movement-specific terrain check still decides whether the base is usable.
 export function sameLayer(rules: ReadRules, from: Point, at: Point): Point {
@@ -163,13 +178,10 @@ export function nearActor(w: GameWorld, at: Point, actor: ReadActor) {
 export function center(rules: ReadRules, e: ReadActor): Point {
   const d = rules.strategy?.products[e.type],
     p = position(e)
-  return d
-    ? {
-        x: p.x + Math.floor(d.width / 2),
-        y: p.y + Math.floor(d.height / 2),
-        ...(p.under ? { under: true as const } : {}),
-      }
-    : p
+  if (!d) return p
+  const x = p.x + Math.floor(d.width / 2)
+  const y = p.y + Math.floor(d.height / 2)
+  return p.under ? { x, y, under: true } : { x, y }
 }
 const obstacleKeys = new WeakMap<ReadRules, ReadonlySet<number>>()
 // Partial damage cannot affect passability. Collapse and repair invalidate
@@ -369,19 +381,65 @@ export interface Network {
   recovering: boolean
   disabledBuildings?: boolean
 }
+// Both the house network and spectator power meters use the current
+// hit points and garrison. A meter does not need to rebuild the tech tree.
+export function suppliedPower(
+  rules: ReadRules,
+  e: ReadActor,
+  d: Blueprint,
+  def: ReadRules['units'][string],
+) {
+  const bonus =
+    d.extraPower && (def.tags.includes('bio') || def.tags.includes('unit-absorb'))
+      ? e.parts.service!.passengers.length * d.extraPower
+      : 0
+  if (rules.strategy!.timing) {
+    const output = Math.max(0, d.power) + Math.max(0, bonus)
+    return output ? powerOutput(output, e.parts.health.hp, def.hp) : 0
+  }
+  return d.power > 0 ? Math.ceil(((d.power + bonus) * e.parts.health.hp) / def.hp) : 0
+}
 // A house can own thousands of units that affect its type counts and
 // prerequisites but supply no electricity, factories, radar or bonuses.
 // Only classify immutable rules. Health, grants and disabling stay live.
-function networkType(rules: ReadRules, type: string) {
+export function spatialProfile(rules: ReadRules, type: string) {
+  const product = rules.strategy!.products[type]!,
+    unit = rules.units[type]!
+  return {
+    width: product.width,
+    height: product.height,
+    sight: Math.max(unit.sight, product.sensors, product.detectDisguiseRange ?? 0),
+    launcher: unit.tags.includes('superweapon'),
+    satellite: unit.tags.includes('satellite'),
+    screen: !!product.gapRadius,
+    air: unit.movement === 'air',
+  }
+}
+function actorProfile(rules: ReadRules, type: string) {
   const product = rules.strategy!.products[type]!
   const unit = rules.units[type]!
   const radar = unit.tags.includes('radar')
+  const manual = unit.tags.includes('manual-fire'),
+    charger = unit.tags.includes('charger')
   const recovering = unit.tags.includes('mcv') || unit.tags.includes('yard')
   return {
     product,
     unit,
     radar,
     recovering,
+    spatial: spatialProfile(rules, type),
+    manual,
+    charger,
+    unarmed: !unit.weapons.length && !product.secondary,
+    periodic: !!unit.weapons.length && !manual && !charger,
+    areaGuard: unit.tags.includes('default-area-guard'),
+    opportunity: unit.tags.includes('opportunity'),
+    turret: unit.tags.includes('turret'),
+    chrono: unit.tags.includes('chronojump'),
+    worker: unit.tags.includes('worker'),
+    robot: unit.tags.includes('robot'),
+    airfield: product.producers.includes('aircraft') || unit.tags.includes('airport-bound'),
+    refinery: building(product) && !product.worker && unit.tags.includes('refinery'),
     plain:
       !product.power &&
       !product.extraPower &&
@@ -393,7 +451,16 @@ function networkType(rules: ReadRules, type: string) {
       !recovering,
   }
 }
-const networkTypes = new WeakMap<ReadRules, Map<string, ReturnType<typeof networkType>>>()
+type Profile = ReturnType<typeof actorProfile>
+const byRules = new WeakMap<ReadRules, Map<string, Profile>>()
+function profilesFor(rules: ReadRules) {
+  let types = byRules.get(rules)
+  if (!types) {
+    types = new Map()
+    if (Object.isFrozen(rules)) byRules.set(rules, types)
+  }
+  return types
+}
 export function network(
   rules: ReadRules,
   entities: Iterable<ReadActor>,
@@ -413,11 +480,7 @@ export function network(
     }
   }
   const strategy = rules.strategy!
-  let types = networkTypes.get(rules)
-  if (!types) {
-    types = new Map()
-    if (Object.isFrozen(rules)) networkTypes.set(rules, types)
-  }
+  const types = profilesFor(rules)
   const independent = new Set<string>()
   let costBonus: PriceGroups[] | undefined
   let psychic: ReadActor[] | undefined
@@ -433,7 +496,7 @@ export function network(
   for (const e of entities) {
     if (e.owner !== id || e.parts.missile || e.parts.service?.wing) continue
     let profile = types.get(e.type)
-    if (!profile) types.set(e.type, (profile = networkType(rules, e.type)))
+    if (!profile) types.set(e.type, (profile = actorProfile(rules, e.type)))
     const { product: d, unit: def } = profile
     const s = e.parts.service!
     counts.set(e.type, (counts.get(e.type) ?? 0) + 1)
@@ -448,14 +511,7 @@ export function network(
       continue
     }
     if (d.power < 0) demand -= d.power
-    const bonus =
-      d.extraPower && (def.tags.includes('bio') || def.tags.includes('unit-absorb'))
-        ? s.passengers.length * d.extraPower
-        : 0
-    if (strategy.timing) {
-      const output = Math.max(0, d.power) + Math.max(0, bonus)
-      if (output) supply += powerOutput(output, e.parts.health.hp, def.hp)
-    } else if (d.power > 0) supply += Math.ceil(((d.power + bonus) * e.parts.health.hp) / def.hp)
+    if (d.power > 0 || d.extraPower) supply += suppliedPower(rules, e, d, def)
     // HouseClass::RecalculateCostMultipliers (0x50BF60) accumulates
     // the five factors, including plants without power.
     if (d.costBonus) (costBonus ??= []).push(d.costBonus)

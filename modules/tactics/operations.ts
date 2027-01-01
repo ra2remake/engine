@@ -769,8 +769,10 @@ export const operations = (targeting: TargetingPolicy, workerSteps: boolean): Sy
     const policy = w.rules.strategy!
     const care = w.tick % policy.hospitalDelay === 0 || w.tick % policy.workshopDelay === 0
     const medics = w.tick % 15 === 0
-    const actors = w.roster()
-    for (const e of actors) {
+    const actors = w.roster(),
+      { profiles } = facilities(w)
+    for (let i = 0; i < actors.length; i++) {
+      const e = actors[i]!
       if (!w.remains(actors, e)) continue
       if (!e.owner || e.parts.missile) continue
       const s = service(e)
@@ -790,11 +792,11 @@ export const operations = (targeting: TargetingPolicy, workerSteps: boolean): Sy
         continue
       }
       if (s.frozenUntil > w.tick) {
-        if (s.paidAt && spec(w, e).income) s.paidAt++
+        if (s.paidAt && profiles[i]!.product.income) s.paidAt++
         continue
       }
       if (s.hangar) updateHangar(w, e)
-      if (medics || care || spec(w, e).income)
+      if (medics || care || profiles[i]!.product.income)
         benefits(w, e, care ? grids.get(e.owner) : undefined, medics)
       const aboard = s.passengers[0]
       if (

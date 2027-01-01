@@ -56,6 +56,7 @@ import {
   pointKey,
   ring,
   service,
+  facilities,
   spec,
   tagged,
 } from './base.js'
@@ -792,13 +793,17 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
     let sky: ReturnType<typeof flightSurface> | undefined
     let roofSlots: Map<number, number> | undefined
     const terrain = () => (sky ??= flightSurface(w))
-    const actors = w.roster()
-    for (const e of actors) {
+    const actors = w.roster(),
+      { profiles } = facilities(w)
+    for (let i = 0; i < actors.length; i++) {
+      const e = actors[i]!,
+        profile = profiles[i]!
       if (!w.remains(actors, e)) continue
       const s = service(e),
         patrol = s.patrol
       if (s.leap) continue
-      const movement = w.rules.units[e.type]!.movement
+      const unit = profile.unit,
+        movement = unit.movement
       if (
         w.rules.strategy?.timing &&
         (movement === 'float' || movement === 'hover') &&
@@ -822,8 +827,8 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
           s.mission?.kind === 'rearm' ||
           e.parts.order.kind === 'attack' ||
           e.parts.order.kind === 'bombard') &&
-        spec(w, e).fixedWing &&
-        spec(w, e).flightTurnRate &&
+        profile.product.fixedWing &&
+        profile.product.flightTurnRate &&
         tagged(w.rules, e.type, 'airport-bound')
       ) {
         if (!s.parked || e.parts.order.kind !== 'idle')
@@ -833,9 +838,9 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
       if (s.flight && (s.lift || s.frozenUntil > w.tick || s.disabledUntil > w.tick)) continue
       if (
         s.flight &&
-        (e.parts.order.kind === 'idle' || s.deployed || (s.parked && !spec(w, e).jumpjet))
+        (e.parts.order.kind === 'idle' || s.deployed || (s.parked && !profile.product.jumpjet))
       ) {
-        const d = spec(w, e)
+        const d = profile.product
         const roof = d.jumpjet
           ? terrain().roof(position(e), s.flight.departing ? s.factory : undefined)
           : 0
@@ -860,7 +865,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
         if (s.parked && !s.flight && d.jumpjet && tagged(w.rules, e.type, 'transport'))
           occupation = undefined
       }
-      if (s.deployment && advanceDeployment(s, w.tick, spec(w, e).deployment)) continue
+      if (s.deployment && advanceDeployment(s, w.tick, profile.product.deployment)) continue
       // Keep stopped-between-cells and scripted patrols on the full path.
       if (
         e.parts.order.kind === 'idle' &&
@@ -871,7 +876,6 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
         !e.parts.motor.credit
       )
         continue
-      const unit = w.rules.units[e.type]!
       if (!e.owner && patrol && e.parts.order.kind === 'idle' && patrol.resume <= w.tick) {
         if (patrol.panic) {
           patrol.resume = w.tick + 60
@@ -895,7 +899,10 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
       }
       if (
         !unit.speed ||
-        (!e.owner && !patrol && e.parts.order.kind !== 'attack' && !(s.fear && spec(w, e).fraidyCat)) ||
+        (!e.owner &&
+          !patrol &&
+          e.parts.order.kind !== 'attack' &&
+          !(s.fear && profile.product.fraidyCat)) ||
         s.deployed ||
         s.mission?.kind === 'service' ||
         s.lift ||
@@ -905,7 +912,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
       )
         continue
       if (s.bow !== undefined && (e.parts.order.kind === 'attack' || e.parts.order.kind === 'bombard')) {
-        const rate = spec(w, e).turnRate!
+        const rate = profile.product.turnRate!
         const delta = ((s.bow * 32 - s.hull! + 384) % 256) - 128
         s.hull = (s.hull! + Math.sign(delta) * Math.min(Math.abs(delta), rate) + 256) % 256
         s.facing = s.bow
@@ -932,7 +939,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
         const site = end.roof,
           d = spec(w, site),
           corner = position(site),
-          jet = spec(w, e).jumpjet!
+          jet = profile.product.jumpjet!
         const top = Math.max(100, Math.trunc((unit.speed * s.speedBoost) / 100))
         occupation ??= new Occupation(w)
         const prior = s.flight?.disc,
@@ -1026,7 +1033,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
         delete s.throttle
         delete s.hoverThrottle
         if (e.parts.order.kind === 'attack' || e.parts.order.kind === 'bombard') {
-          const jet = spec(w, e).jumpjet
+          const jet = profile.product.jumpjet
           if (jet && s.ascendAt !== undefined && w.tick >= s.ascendAt) {
             s.flight ??= { height: 0, speed: 0, launch: 1 }
             s.parked = false
@@ -1052,7 +1059,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
         delete s.halt
       }
       occupation ??= new Occupation(w)
-      if (s.mission?.kind !== 'exit' && tagged(w.rules, e.type, 'chronojump')) {
+      if (s.mission?.kind !== 'exit' && profile.chrono) {
         jump(w, occupation, e, end.at, end.range, occupation.obstacles(e))
         continue
       }
@@ -1072,7 +1079,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
         motor.credit &&
         (!next || !same(motor.next, next)) &&
         e.parts.motor === motor &&
-        spec(w, e).driveSteps &&
+        profile.product.driveSteps &&
         terrainSpeed(surface(w), unit.movement, motor.next)
       ) {
         delete s.driveTurn
@@ -1086,7 +1093,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
         continue
       }
       if (motor.next && !same(motor.next, next)) motor.credit = 0
-      const def = spec(w, e),
+      const def = profile.product,
         delay = def.camouflageDelay
       if (delay) s.coverAt = w.tick + 1 + delay
       // Drive nose-first onto the pad. The unloading mission turns the
@@ -1096,11 +1103,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
       if (s.driveTurn && (s.driveTurn.second ? s.driveTurn.to : s.driveTurn.from) !== heading)
         delete s.driveTurn
       if (rate && !s.driveTurn) {
-        if (
-          s.turret &&
-          !tagged(w.rules, e.type, 'opportunity') &&
-          (!w.rules.strategy?.timing || !tagged(w.rules, e.type, 'turret'))
-        )
+        if (s.turret && !profile.opportunity && (!w.rules.strategy?.timing || !profile.turret))
           delete s.turret
         // Hull and weapon bearings are independent. Do not charge a movement
         // step until the chassis has finished turning onto the route.
@@ -1301,7 +1304,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
         if (walking) {
           if (prone(e)) stride = crawlSpeed(Math.floor(stride / 100)) * 100
           const walk = (s.walk ??= { ...infantryOffset(s.subcell), slot: s.subcell, wait: true })
-          const worker = !!(s.factory && timing.slaveMiner && tagged(w.rules, e.type, 'worker'))
+          const worker = !!(s.factory && timing.slaveMiner && profile.worker)
           if (!worker || walk.wait)
             walk.slot = occupation.infantrySlot(
               next,
@@ -1324,7 +1327,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
       s.route.shift()
       s.blocked = 0
       if (s.flight?.origin) delete s.flight.origin
-      if (s.flight && spec(w, e).jumpjet) terrain().cross(e, next)
+      if (s.flight && profile.product.jumpjet) terrain().cross(e, next)
       occupation.move(e, next)
       w.emit('unit:moved', { entity: e.id, unit: e.type, owner: e.owner, ...next })
       for (const [zone, at] of Object.entries(w.rules.map.zones))
@@ -1335,7 +1338,7 @@ function resolveNavigation(keepMinerLane: boolean, checkShifts: boolean) {
           s.workAt = Math.max(s.workAt, w.tick + 75)
         stop(e)
         if (s.mission?.kind === 'advance') s.mission = null
-        if (tagged(w.rules, e.type, 'worker') && s.factory && !s.mission)
+        if (profile.worker && s.factory && !s.mission)
           s.mission = { kind: 'gather', target: null, returning: false }
       }
     }

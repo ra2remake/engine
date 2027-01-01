@@ -22,6 +22,7 @@ export {
 } from './strategy.js'
 export { terrainSpeed, allied, CELL, PARACHUTE_TICKS } from './model.js'
 export { findPath, regions, staticRegions } from './path.js'
+export { localRegions } from './connectivity.js'
 export { changedAmounts } from './survey.js'
 export {
   acceptsRally,

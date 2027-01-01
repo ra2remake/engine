@@ -404,7 +404,12 @@ function enterMine(
   return false
 }
 
-function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
+// Only a mover with an existing reservation or a miner being updated
+// in this phase can claim a bay. Recheck the live task and motor each
+// time. Revert to the live roster on worker spawns and transformations.
+type DockTraffic = { roster: readonly Actor[]; candidates: Actor[] }
+
+function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>, traffic: DockTraffic) {
   const s = service(e),
     p = position(e),
     def = w.rules.units[e.type]!
@@ -450,7 +455,8 @@ function dock(w: GameWorld, e: Actor, m: Extract<Mission, { kind: 'gather' }>) {
         // Only blocked miners need a complete navigation mask.
         if (occupied ? occupied.has(pointKey(w, platform)) : groundOccupied(w, platform)) continue
         let taken = false
-        for (const other of w.roster()) {
+        const roster = w.roster()
+        for (const other of roster === traffic.roster ? traffic.candidates : roster) {
           if (other.id === e.id || other.parts.missile) continue
           const task = other.parts.service?.mission
           if (
@@ -752,6 +758,7 @@ function harvest(
   reserved: Map<number, number>,
   search: DepositSearch,
   workerSteps: boolean,
+  traffic: DockTraffic,
 ) {
   const p = position(e),
     s = service(e),
@@ -782,7 +789,7 @@ function harvest(
   }
   if (m.returning) {
     if (m.phase === 'finishing') delete m.phase
-    dock(w, e, m)
+    dock(w, e, m, traffic)
     return
   }
   const fields = w.globals.economy!.deposits
@@ -811,7 +818,7 @@ function harvest(
       delete m.phase
       m.returning = true
       if (rules.timing && !d.harvestRate) s.workAt = w.tick + 1
-      else dock(w, e, m)
+      else dock(w, e, m, traffic)
     } else {
       // The last load may exhaust the field. Clear the ramp even if
       // there is no new harvest order to pull the truck off it.
@@ -1090,10 +1097,15 @@ export function economy(w: GameWorld, workerSteps: boolean) {
   const search = DepositSearch.forPhase(w)
   const reserved = new Map<number, number>()
   const miners: Actor[] = []
-  for (const e of w.roster()) {
+  const traffic: DockTraffic = { roster: w.roster(), candidates: [] }
+  const { profiles } = facilities(w)
+  for (let i = 0; i < traffic.roster.length; i++) {
+    const e = traffic.roster[i]!
     const s = service(e),
       m = s.mission
-    if (m?.kind === 'gather' || s.factory || spec(w, e).worker) miners.push(e)
+    const miner = m?.kind === 'gather' || s.factory || profiles[i]!.product.worker
+    if (miner) miners.push(e)
+    if (miner || e.parts.motor.next) traffic.candidates.push(e)
     if (m?.kind === 'gather' && !m.returning && m.target) reserveOre(w, reserved, e, m.target)
   }
   // Packing a mine replaces it and can reassign existing workers.
@@ -1183,14 +1195,14 @@ export function economy(w: GameWorld, workerSteps: boolean) {
             if (distanceSquared(position(master), position(e)) > 2 * CELL * CELL) approach(w, e, master)
             else if (e.parts.order.kind === 'move') stop(e)
             s.workAt = w.tick + mine.managerRate
-          } else dock(w, e, m)
+          } else dock(w, e, m, traffic)
           continue
         }
         if ((host.buildUntil ?? 0) > w.tick) continue
       }
     }
     if (s.frozenUntil <= w.tick && !s.yielding && m?.kind === 'gather')
-      harvest(w, e, m, reserved, search, workerSteps)
+      harvest(w, e, m, reserved, search, workerSteps, traffic)
   }
 }
 

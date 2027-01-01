@@ -25,6 +25,7 @@ import {
   center,
   incomeInterval,
   network,
+  suppliedPower,
   psychicSonar,
   productionStep,
   tagged,
@@ -330,7 +331,7 @@ interface Publication {
   tick: number
   source: WeakSet<State>
   survey?: Survey
-  low: boolean[]
+  meters: { supply: number; demand: number; low: boolean }[]
   publicRows: (Row | undefined)[]
   silhouettes: (ChartRow | undefined)[]
   groups: Map<number, boolean>
@@ -521,6 +522,7 @@ function byId<T extends { readonly id: number }>(rows: readonly T[], id: number)
   }
   return undefined
 }
+const stopped = { moving: null, travel: 0 } as const
 const idle: Order = Object.freeze({ kind: 'idle' })
 // Enumerate only references when sealing thousands of flat records. A
 // new non-scalar property must be covered before this file will compile.
@@ -820,6 +822,8 @@ function bridgeReports() {
 function context(rules: Rules, survey?: ReturnType<typeof surveys>, bonusPricing = true) {
   return {
     poses: [] as Combat[],
+    ownSites: [] as ChartRow[],
+    otherSites: [] as ChartRow[],
     batches: new WeakMap<readonly BuildJob[], BuildJob[]>(),
     catalogue: catalogue(rules, bonusPricing),
     coverage: coverage(rules.map.width, rules.map.height),
@@ -860,7 +864,7 @@ export function createObserver(rules: Rules, bonusPricing = true) {
       frame,
       tick: s.nextTick,
       source: new WeakSet([s]),
-      low: [],
+      meters: [],
       publicRows: [],
       silhouettes: [],
       groups: new Map(),
@@ -954,29 +958,49 @@ function project(
   const rows: Row[] = []
   const silhouettes: ChartRow[] = []
   const own = s.globals.economy?.houses[player]
-  // A network contains live actors. Share only the low-power bit needed
-  // for foreign jammers, aircraft, radar and superweapon status.
+  // Networks contain live actors. Share only the three public readings
+  // needed for power indicators, foreign jammers, aircraft and weapons.
   const publication = cache.publication
-  const low = publication?.low ?? []
+  const meters = publication?.meters ?? []
   function actors(id: number, sightOnly: boolean) {
     if (!publication) return s.entities
     const byOwner = sightOnly ? publication.facts.power : publication.facts.owners
     return byOwner[id]?.map((i) => s.entities[i]!) ?? []
   }
-  function lowPower(id: number) {
-    return (low[id] ??= network(
-      rules,
-      actors(id, true),
-      s.globals.economy!.houses[id]!,
-      id,
-      s.nextTick,
-    ).low)
+  function meter(id: number) {
+    const prior = meters[id]
+    if (prior) return prior
+    const house = s.globals.economy!.houses[id]!
+    if (!publication) {
+      const { supply, demand, low } = network(rules, s.entities, house, id, s.nextTick)
+      return (meters[id] = { supply, demand, low })
+    }
+    const { power, profiles } = publication.facts
+    let supply = 0,
+      demand = 0
+    for (const i of power[id] ?? []) {
+      const actor = s.entities[i]!,
+        status = actor.parts.service!
+      if (
+        actor.parts.missile ||
+        status.wing ||
+        status.disabledUntil > s.nextTick ||
+        status.frozenUntil > s.nextTick
+      )
+        continue
+      const { product, unit } = profiles[i]!
+      if (product.power < 0) demand -= product.power
+      if (product.power > 0 || product.extraPower) supply += suppliedPower(rules, actor, product, unit)
+    }
+    const offline = house.blackout > s.nextTick
+    return (meters[id] = { supply: offline ? 0 : supply, demand, low: offline || demand > supply })
   }
+  const lowPower = (id: number) => meter(id).low
   const needsPower =
     !chart || !publication || publication.facts.sensors[player] || own?.spyTech.includes('satellite')
   const local = own && needsPower ? actors(player, chart) : undefined
   const grid = own && local ? network(rules, local, own, player, s.nextTick) : null
-  if (grid) low[player] = grid.low
+  if (grid) meters[player] = { supply: grid.supply, demand: grid.demand, low: grid.low }
   const persistent = rules.map.match?.fogOfWar === false
   const satellite =
       overview ||
@@ -1353,6 +1377,25 @@ function project(
       !status?.sortie &&
       !status?.wing &&
       !(status?.factory && (profile?.worker ?? tagged(rules, e.type, 'worker')))
+    // A chart is only a building silhouette. Reuse its frozen scalars
+    // after this seat's full visibility and identity tests. No orders,
+    // animation, private observations or references to live actors.
+    const outlines = chart && !masked ? (owned ? cache.ownSites : cache.otherSites) : undefined
+    const last = outlines?.[i]
+    if (
+      last &&
+      last.id === e.id &&
+      last.type === e.type &&
+      last.owner === e.owner &&
+      last.hp === health.hp &&
+      last.maxHp === unit.hp &&
+      last.x === cell.x &&
+      last.y === cell.y
+    ) {
+      silhouettes.push(last)
+      if (publication && !owned && unmasked?.[i]) publication.silhouettes[i] = last
+      continue
+    }
     const row: Row = {
       id: e.id,
       type: e.type,
@@ -1376,6 +1419,7 @@ function project(
         const contact: ChartRow = row
         if (owned) contact.own = true
         silhouettes.push(Object.freeze(contact))
+        if (outlines) outlines[i] = contact
         if (publication && !owned && unmasked?.[i]) publication.silhouettes[i] = contact
       }
       continue
@@ -1406,8 +1450,7 @@ function project(
   if (overview && grid) {
     result.view.info.standings = s.players.map((id) => {
       const house = s.globals.economy!.houses[id]!
-      const { supply, demand, low } =
-        id === player ? grid : network(rules, actors(id, false), house, id, s.nextTick)
+      const { supply, demand, low } = meter(id)
       return {
         player: id,
         credits: house.credits,
@@ -1430,7 +1473,7 @@ function project(
     masked: boolean,
     tree: boolean,
   ) {
-    const { weapon, health, order, control, service: status } = e.parts
+    const { weapon, health, order, control, service: status, motor } = e.parts
     const unit = profile?.unit ?? rules.units[e.type]!,
       cell = position(e)
     if (cell.under) row.under = true
@@ -1452,7 +1495,10 @@ function project(
     if (status && profile) {
       const { product: d, worker } = profile
       const halt = status.halt
-      const { moving, travel } = observedTravel(rules, e, s.globals.economy?.bridgeDamage)
+      const { moving, travel } =
+        halt || motor.next || order.kind === 'move'
+          ? observedTravel(rules, e, s.globals.economy?.bridgeDamage)
+          : stopped
       const course =
         status.wing?.course ?? status.sortie?.course ?? status.flight?.fighter ?? status.flight?.disc
       const leap = status.leap
@@ -1522,7 +1568,8 @@ function project(
       const unloading = !worker && stationary && gather?.phase === 'unloading'
       const combat: NonNullable<Row['combat']> = {
         ...(offset ? { offset } : {}),
-        parked: status.parked || (!status.flight?.height && landedEmplacement(rules, e)),
+        parked:
+          status.parked || (!!status.deployed && !status.flight?.height && landedEmplacement(rules, e)),
         travel: leap ? 0 : travel,
         subcell: status.subcell,
         facing: status.facing,

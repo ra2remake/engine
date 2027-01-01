@@ -415,9 +415,30 @@ export function bombardWeapon(w: GameWorld, e: Actor, at: Point) {
   }
 }
 
+// A fresh chassis can ask for the same weapon slots during acquisition,
+// movement and firing. Never cache the target, range or ability to fire.
+// Crew, rank, deployment, staged weapons and charged coils are live.
+const standardWeapons = new WeakMap<ReadRules, Map<string, Loadout | null>>()
+function armament(w: GameWorld, e: Actor): Loadout | null {
+  const s = service(e),
+    { weapon } = e.parts
+  if (!s.xp && !weapon.heat && !weapon.spool && !s.deployed && !s.passengers.length) {
+    let types = standardWeapons.get(w.rules)
+    if (!types && Object.isFrozen(w.rules)) standardWeapons.set(w.rules, (types = new Map()))
+    const known = types?.get(e.type)
+    if (known !== undefined) return known
+    if (types && !tagged(w.rules, e.type, 'overpowerable')) {
+      const result = equipped(w, e)
+      types.set(e.type, result && Object.freeze(result))
+      return result
+    }
+  }
+  return equipped(w, e)
+}
+
 // Select a slot before applying its rank variant. Promotion must never
 // replace a deployed weapon with an unrelated primary or reset a heat stage.
-function armament(w: GameWorld, e: Actor): Loadout | null {
+function equipped(w: GameWorld, e: Actor): Loadout | null {
   return loadout(
     w.rules,
     e.type,
@@ -1191,27 +1212,22 @@ export function finishApproach(w: GameWorld, e: Actor) {
   return true
 }
 
-// Per-type scan conditions depend only on the loaded rule set.
-type GuardType = {
-  unarmed: boolean
-  periodic: boolean
-  area: boolean
-}
-const guardTypes = new WeakMap<ReadRules, Map<string, GuardType>>()
 export function acquire(w: GameWorld, grids: Map<number, Network>, policy: TargetingPolicy) {
   const { preferAir } = policy
   const currentGrid = (owner: number) => grids.get(owner)!
-  let types = guardTypes.get(w.rules)
-  if (!types) {
-    types = new Map()
-    if (Object.isFrozen(w.rules)) guardTypes.set(w.rules, types)
-  }
+  const roster = w.roster()
+  const { profiles } = facilities(w)
   const contestants: Actor[] = []
+  const active: typeof profiles = []
   const owners = new Set<number>()
-  for (const e of w.roster()) {
+  for (let i = 0; i < roster.length; i++) {
+    const e = roster[i]!
     if (e.parts.service?.estimatedHp !== undefined) refreshEstimate(e, w.tick)
     if (e.owner) owners.add(e.owner)
-    if (e.owner || defends(w, e)) contestants.push(e)
+    if (e.owner || defends(w, e)) {
+      contestants.push(e)
+      active.push(profiles[i]!)
+    }
   }
   // Keep scan scheduling unchanged, but skip spatial searches when a
   // house has no possible opponents. Neutral retaliation and chaos are
@@ -1227,7 +1243,7 @@ export function acquire(w: GameWorld, grids: Map<number, Network>, policy: Targe
   // Production and assignments can change the network after the initial
   // operations survey. Cache only the fresh sight checks in this pass.
   const networks: Network[] = []
-  const area = Object.assign(() => (index ??= new Vicinity(w.rules, contestants)), {
+  const area = Object.assign(() => (index ??= new Vicinity(w.rules, contestants, active)), {
     grid: (owner: number) => (networks[owner] ??= gridFor(w, owner, facilities(w).combatPower)),
   })
   // Many guards in one base scan exactly the same sectors. Ownership
@@ -1241,32 +1257,23 @@ export function acquire(w: GameWorld, grids: Map<number, Network>, policy: Targe
     hostile.set(list, { owner, actors })
     return actors
   }
-  for (const e of contestants) {
+  for (let i = 0; i < contestants.length; i++) {
+    const e = contestants[i]!,
+      guard = active[i]!
     const s = service(e),
-      unit = w.rules.units[e.type]!,
+      unit = guard.unit,
       order = e.parts.order
     if (!s.mission && e.parts.weapon.fireAt === null) {
       // A move that cannot clear a guard or cancel a pending shot
       // reaches the no-scanning branch without any other state change.
       if (order.kind === 'move' && s.guard === undefined) continue
       if (order.kind === 'idle') {
-        let guard = types.get(e.type)
-        if (!guard) {
-          guard = {
-            unarmed: !unit.weapons.length && !spec(w, e).secondary,
-            periodic:
-              !!unit.weapons.length &&
-              !unit.tags.includes('manual-fire') &&
-              !unit.tags.includes('charger'),
-            area: unit.tags.includes('default-area-guard'),
-          }
-          types.set(e.type, guard)
-        }
         if (guard.unarmed && !s.passengers.length && s.guard === undefined) continue
-        if (s.scanAfter > w.tick && guard.periodic && (s.guard !== undefined || !guard.area)) continue
+        if (s.scanAfter > w.tick && guard.periodic && (s.guard !== undefined || !guard.areaGuard))
+          continue
       }
     }
-    const d = spec(w, e),
+    const d = guard.product,
       advance = s.mission?.kind === 'advance' ? s.mission : null
     if (!operational(w, e, currentGrid, d, unit)) {
       e.parts.weapon.fireAt = null
@@ -1313,8 +1320,8 @@ export function acquire(w: GameWorld, grids: Map<number, Network>, policy: Targe
     if (advance && e.parts.order.kind === 'idle') navigate(e, advance.target)
     if (
       // A manual launcher still needs an explicit order after taking damage.
-      unit.tags.includes('manual-fire') ||
-      (!unit.weapons.length && !d.secondary && !s.passengers.length)
+      guard.manual ||
+      (guard.unarmed && !s.passengers.length)
     ) {
       delete s.guard
       continue
@@ -1337,13 +1344,13 @@ export function acquire(w: GameWorld, grids: Map<number, Network>, policy: Targe
       e.owner &&
       e.parts.order.kind === 'idle' &&
       w.rules.strategy!.timing &&
-      unit.tags.includes('default-area-guard')
+      guard.areaGuard
     )
       s.guard = true
     // A Guard next to an eligible coil checks immediately, before the
     // first general scan. A hostile already in reach takes precedence.
     const coil =
-      unit.tags.includes('charger') && !advance && !s.plan && s.chaosUntil <= w.tick
+      guard.charger && !advance && !s.plan && s.chaosUntil <= w.tick
         ? adjacentCoil(w, e, area)
         : undefined
     if (!trackingGround && s.scanAfter > w.tick && !coil) continue
@@ -1368,7 +1375,7 @@ export function acquire(w: GameWorld, grids: Map<number, Network>, policy: Targe
     if (
       e.owner &&
       !opponents.has(e.owner) &&
-      !unit.tags.includes('charger') &&
+      !guard.charger &&
       !s.retaliation &&
       !w.rules.map.match!.playersAttackNeutral &&
       s.chaosUntil <= w.tick

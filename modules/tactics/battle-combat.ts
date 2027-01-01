@@ -1397,10 +1397,13 @@ export function disengage(w: GameWorld, moveLifts = false) {
   do {
     const lifted: Actor[] = []
     dropped = false
-    for (const e of w.entities()) {
-      if (service(e).lift) lifted.push(e)
-      if (service(e).erasers) temporal(w, e, false)
-      const mission = service(e).mission
+    const actors = w.roster()
+    for (const e of actors) {
+      if (!w.remains(actors, e)) continue
+      const s = service(e)
+      if (s.lift) lifted.push(e)
+      if (s.erasers) temporal(w, e, false)
+      const mission = s.mission
       if (mission?.kind === 'escort' && !w.get(mission.target)) {
         service(e).mission = null
         stop(e)
@@ -1434,7 +1437,7 @@ export function defeatHouse(w: GameWorld, owner: number, keepWalls: boolean) {
     nextId = 0
   const area = () => {
     if (!index || nextId !== w.state.nextEntityId) {
-      index = new Vicinity(w.rules, w.roster())
+      index = new Vicinity(w.rules, w.roster(), facilities(w).profiles)
       nextId = w.state.nextEntityId
     }
     return index
@@ -1491,7 +1494,7 @@ function resolveCombat(legacyNavalAim: boolean, policy: TargetingPolicy) {
     // pull a target. Rebuild for those changes, filter removals on lookup.
     const area = () => {
       if (!index || nextId !== w.state.nextEntityId) {
-        index = new Vicinity(w.rules, w.roster())
+        index = new Vicinity(w.rules, w.roster(), facilities(w).profiles)
         nextId = w.state.nextEntityId
       }
       return index
@@ -1499,8 +1502,11 @@ function resolveCombat(legacyNavalAim: boolean, policy: TargetingPolicy) {
     // The impact pass below must continue to see live power changes.
     const spotters = Object.assign(() => area(), { grid: currentGrid })
     const arriving: Actor[] = []
-    const actors = w.roster()
-    for (const e of actors) {
+    const actors = w.roster(),
+      { profiles } = facilities(w)
+    for (let i = 0; i < actors.length; i++) {
+      const e = actors[i]!,
+        profile = profiles[i]!
       if (!w.remains(actors, e)) continue
       if (e.parts.service?.leap) continue
       if (e.parts.missile) {
@@ -1517,11 +1523,15 @@ function resolveCombat(legacyNavalAim: boolean, policy: TargetingPolicy) {
           (order.kind === 'idle' && (e.parts.service?.turret || e.parts.service?.bunker)) ||
           (order.kind === 'move' &&
             e.parts.service &&
-            tagged(w.rules, e.type, 'turret') &&
-            !(tagged(w.rules, e.type, 'opportunity') && spec(w, e).group === 'vehicle'))
+            profile.turret &&
+            !(profile.opportunity && profile.product.group === 'vehicle'))
         )
           returnTurret(w, e)
-        const mounts = order.kind === 'bombard' ? undefined : mountedGuns(w, e, spotters, policy)
+        const s = service(e)
+        const mounts =
+          order.kind !== 'bombard' && s.passengers.length
+            ? mountedGuns(w, e, spotters, policy)
+            : undefined
         if (mounts) {
           for (const mount of mounts) {
             const shot = fire(w, e, currentGrid, spotters, legacyNavalAim, policy, mount)
@@ -1530,11 +1540,16 @@ function resolveCombat(legacyNavalAim: boolean, policy: TargetingPolicy) {
           continue
         }
         if (
-          order.kind === 'idle' &&
+          (order.kind === 'idle' ||
+            (order.kind === 'move' &&
+              !s.passengers.length &&
+              !s.prismHelpers &&
+              !profile.unit.thresholds.length &&
+              (s.scanAfter > w.tick || !profile.opportunity))) &&
           !weapon.heat &&
           !weapon.spool &&
           weapon.fireAt === null &&
-          !e.parts.service?.structuralBeam
+          !s.structuralBeam
         )
           continue
         let shot = fire(w, e, currentGrid, spotters, legacyNavalAim, policy)
@@ -1632,6 +1647,8 @@ function resolveCombat(legacyNavalAim: boolean, policy: TargetingPolicy) {
       impact(w, e.parts.missile!.shot, area, blast)
     }
     const survivors = w.roster()
+    const cfg = w.rules.strategy!
+    const healing = w.tick % cfg.selfHealDelay === 0
     for (const e of survivors) {
       if (!w.remains(survivors, e)) continue
       if (!e.owner) continue
@@ -1640,16 +1657,13 @@ function resolveCombat(legacyNavalAim: boolean, policy: TargetingPolicy) {
         if (!e.parts.service?.passengers.some((p) => p.gun?.captive)) overload(w, e)
         if (!w.get(e.id)) continue
       }
-      const def = w.rules.units[e.type]!
-      const cfg = w.rules.strategy!
-      if (
-        w.tick % cfg.selfHealDelay === 0 &&
-        (trained(w.rules, e, 'self_heal') || def.tags.includes('selfheal'))
-      ) {
-        e.parts.health.hp = Math.min(
-          def.hp,
-          e.parts.health.hp + (cfg.selfHealAmount || Math.max(1, Math.floor(def.hp / 100))),
-        )
+      if (healing) {
+        const def = w.rules.units[e.type]!
+        if (trained(w.rules, e, 'self_heal') || def.tags.includes('selfheal'))
+          e.parts.health.hp = Math.min(
+            def.hp,
+            e.parts.health.hp + (cfg.selfHealAmount || Math.max(1, Math.floor(def.hp / 100))),
+          )
       }
       if (c.controller !== null) {
         const owner = w.get(c.controller)

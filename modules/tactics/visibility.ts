@@ -1,18 +1,20 @@
 import type { GameWorld, Tactics, Point, ReadActor, ReadRules } from './model.js'
 import { allied, sightOf } from './model.js'
-import { center, level } from './base.js'
+import { center, facilities, level } from './base.js'
 
 import type { System } from '../../packages/simulation/world.js'
+
+type SightProfiles = ReturnType<typeof facilities>['profiles']
 
 // Ordinary ground sight is projected down a cliff in isometric cells.
 // Scans, aircraft and bridge layers keep their existing sight circles.
 // A spotter above the cliff can disclose a target to another weapon.
-function eyeLevel(rules: ReadRules, e: ReadActor, from: Point) {
+function eyeLevel(rules: ReadRules, e: ReadActor, from: Point, unit?: ReadRules['units'][string]) {
   if (
     !rules.map.levels ||
     !rules.strategy?.timing ||
     from.under ||
-    rules.units[e.type]!.movement === 'air' ||
+    (unit ?? rules.units[e.type]!).movement === 'air' ||
     e.parts.service?.lift ||
     e.parts.service?.droppingUntil ||
     rules.map.tiles[from.y]?.[from.x] === 'j'
@@ -101,11 +103,10 @@ function orderedCells(words: Uint32Array | readonly number[]) {
   return sorted
 }
 
-function publicLauncher(rules: ReadRules, e: ReadActor) {
-  return !!e.owner &&
-    e.parts.service?.buildUntil === undefined &&
-    !!rules.strategy &&
-    rules.units[e.type]!.tags.includes('superweapon')
+function publicLauncher(rules: ReadRules, e: ReadActor, profile?: SightProfiles[number]) {
+  if (!e.owner || profile?.spatial.launcher === false || e.parts.service?.buildUntil !== undefined) return
+  if (profile) return profile.product
+  return rules.strategy && rules.units[e.type]!.tags.includes('superweapon')
     ? rules.strategy.products[e.type]
     : undefined
 }
@@ -117,6 +118,7 @@ export function sightSources(
   rules: ReadRules,
   players: readonly number[],
   entities: readonly ReadActor[],
+  profiles?: SightProfiles,
 ) {
   if (players.length < 3 || entities.length < 128) return
   const byPlayer = new Map<number, number[]>()
@@ -128,7 +130,7 @@ export function sightSources(
   if (groups.size < 3) return
   for (let i = 0; i < entities.length; i++) {
     const e = entities[i]!
-    if (publicLauncher(rules, e)) {
+    if (publicLauncher(rules, e, profiles?.[i])) {
       for (const group of groups) group.push(i)
     } else byPlayer.get(e.owner)?.push(i)
   }
@@ -173,6 +175,7 @@ export class SightMask {
     scans: readonly { target: Point; range: number }[],
     collectKeys = true,
     sources?: readonly number[],
+    profiles?: SightProfiles,
   ) {
     const circles = this.#scratch
     circles.length = 0
@@ -187,17 +190,21 @@ export class SightMask {
     }
     const count = sources?.length ?? entities.length
     for (let i = 0; i < count; i++) {
-      const e = entities[sources ? sources[i]! : i]!
+      const index = sources ? sources[i]! : i
+      const e = entities[index]!
+      const profile = profiles?.[index]
       if (e.parts.missile || e.parts.service?.mineRestUntil !== undefined) continue
       if (!allied(this.rules, player, e.owner)) {
         // A public launcher discloses its foundation and perimeter, never its
         // owner's sight circle. The same mask drives exploration and gaps.
-        const launcher = publicLauncher(this.rules, e)
+        const launcher = publicLauncher(this.rules, e, profile)
         if (launcher) reveal(e.parts.position, launcher.width, launcher.height)
         continue
       }
-      const p = center(this.rules, e)
-      circles.push(p.x, p.y, sightOf(this.rules, e), eyeLevel(this.rules, e, p))
+      const d = profile?.product ?? this.rules.strategy?.products[e.type]
+      const p = d?.width === 1 && d.height === 1 ? e.parts.position : center(this.rules, e)
+      const radius = profile && !e.parts.service?.bunker ? profile.unit.sight : sightOf(this.rules, e)
+      circles.push(p.x, p.y, radius, eyeLevel(this.rules, e, p, profile?.unit))
     }
     for (const { target, range } of scans) circles.push(target.x, target.y, range, -1)
     if ((!collectKeys || this.#ordered) && circles.length === this.#circles.length) {
@@ -387,7 +394,10 @@ export function explore(w: GameWorld, tick: number) {
   let masks = surveys.get(w)
   if (!masks) surveys.set(w, (masks = new Map()))
   const actors = w.roster()
-  const sources = sightSources(w.rules, w.state.players, actors)
+  // Only type data comes from the roster. Recheck the current owner, crew,
+  // construction and flight state before contributing to an alliance's sight.
+  const profiles = w.rules.strategy ? facilities(w).profiles : undefined
+  const sources = sightSources(w.rules, w.state.players, actors, profiles)
   const updated = new Map<number, boolean>()
   for (const id of w.state.players) {
     if (map.match.explored && !economy.houses[id]!.shroudedAt) continue
@@ -402,7 +412,7 @@ export function explore(w: GameWorld, tick: number) {
     if (!mask) masks.set(group, (mask = new SightMask(w.rules)))
     if (!updated.has(group)) {
       const scans = economy.scans.filter((scan) => scan.until >= tick && allied(w.rules, id, scan.owner))
-      updated.set(group, mask.refresh(id, actors, scans, false, sources?.get(id)))
+      updated.set(group, mask.refresh(id, actors, scans, false, sources?.get(id), profiles))
     }
     const current = charts.get(words)
     const changed = (fresh || updated.get(group) || erased) && mask.remember(words)

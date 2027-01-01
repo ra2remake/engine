@@ -88,6 +88,19 @@ export class CellMask {
     }
     return result
   }
+  // Whole masks are compared between surveys. Iterating every set bit
+  // is expensive on maps with large permanent obstructions.
+  equals(other: CellMask) {
+    if (this === other) return true
+    if (this.count !== other.count) return false
+    if (this.words.length !== other.words.length) {
+      for (const k of other) if (!this.has(k)) return false
+      return true
+    }
+    for (let i = 0; i < this.words.length; i++) if (this.words[i] !== other.words[i]) return false
+    if (this.extra) for (const k of this.extra) if (!other.extra?.has(k)) return false
+    return true
+  }
   copy(): CellMask {
     return new CellMask(this.words.slice(), this.extra && new Set(this.extra), this.count)
   }

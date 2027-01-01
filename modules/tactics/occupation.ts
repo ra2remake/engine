@@ -30,6 +30,19 @@ import { movingCenter } from './travel.js'
 import { injure, effect } from './combat.js'
 
 const slots = [2, 4, 3]
+// Terrain obstacles do not normally have a crushable wall overlay. Only
+// the latter need a per-vehicle check, even on a map with thousands of trees.
+const crushableWalls = new WeakMap<GameWorld['rules'], number[]>()
+function lightObstacles(w: GameWorld) {
+  let keys = crushableWalls.get(w.rules)
+  if (!keys) {
+    keys = Object.keys(w.rules.map.match!.obstacles)
+      .map(Number)
+      .filter((k) => lightWall(w, k))
+    if (Object.isFrozen(w.rules)) crushableWalls.set(w.rules, keys)
+  }
+  return keys
+}
 function driveway(p: Point, d: ReturnType<typeof spec>, at: Point, bay: Point | null, mine: boolean) {
   return (
     (mine && mineDoor(p, d, at)) ||
@@ -49,11 +62,16 @@ export function groundOccupied(w: GameWorld, at: Point) {
       !w.rules.map.match?.underDeck?.[key])
   )
     return true
+  const { maxWidth, maxHeight } = facilities(w)
+  const left = at.x - maxWidth,
+    top = at.y - maxHeight
   for (const e of w.roster()) {
     const p = position(e)
     if (
       p.x > at.x ||
+      p.x <= left ||
       p.y > at.y ||
+      p.y <= top ||
       e.parts.missile ||
       service(e).lift ||
       service(e).mineRestUntil !== undefined
@@ -211,7 +229,27 @@ export class Occupation {
     if (boxes) for (const key in boxes) this.markOccupied(Number(key))
     return this.occupiedBits
   }
+  // A second, smaller set of *certain* blockers is worth building only
+  // for long detours. Exclude every cell with mover-specific permissions.
+  // Remove a certainty as soon as a unit uses the cell, never add one
+  // during the phase. The ordinary reservation lookup remains authoritative.
+  private fixedBits?: Uint32Array
+  private variable(key: number) {
+    const k = paddedKey(this.w.rules.map.width, key)
+    this.fixedBits![k >>> 5]! &= ~(1 << (k & 31))
+  }
+  private barriers() {
+    if (!this.fixedBits) {
+      const { width, height } = this.w.rules.map
+      this.fixedBits = this.ground.padded(width, height)
+      for (const key of this.small.keys()) this.variable(key)
+      for (const key of this.driveways.keys()) this.variable(key)
+      for (const key of lightObstacles(this.w)) this.variable(key)
+    }
+    return this.fixedBits
+  }
   private occupy(key: number) {
+    if (this.fixedBits) this.variable(key)
     this.ground.add(key)
     if (this.occupiedBits) this.markOccupied(key)
   }
@@ -386,6 +424,7 @@ export class Occupation {
     return {
       group,
       candidates: () => this.candidates(boxes),
+      barriers: () => this.barriers(),
       preferLookup: ground.size > 1024,
       ...(west >= 0 ? { permitCorner: (k: number) => k === west || k === west + w.rules.map.width } : {}),
       has: blocked,
@@ -455,7 +494,10 @@ export class Occupation {
     if (remaining.length) this.small.set(prev, remaining)
     else {
       this.small.delete(prev)
-      if (!this.driveways.has(prev)) this.ground.delete(prev)
+      if (!this.driveways.has(prev)) {
+        this.ground.delete(prev)
+        if (this.fixedBits) this.variable(prev)
+      }
     }
     const d = spec(w, e)
     if (d.group === 'infantry') {
