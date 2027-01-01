@@ -67,7 +67,13 @@ export type Snapshot = ReturnType<Match['capture']>
 export type Mark = { tick: number; hash: string }
 type Continuation = { kind: 'save'; pending: CommittedBatch; brains: Json[]; revision: number }
 type Film = { kind: 'replay'; input: SparseStream; checks: Mark[]; finalHash: string }
+export interface MatchManifest {
+  gameId: string
+  roomId: string
+  seats: import('./network.js').RoomSeat[]
+}
 type RecordBody = {
+  competition?: MatchManifest
   launch: Launch
   lock: ContentLock
   snapshot: Snapshot
@@ -79,6 +85,7 @@ type RecordBody = {
 } & (Continuation | Film)
 export type RecordData = RecordBody & { startHash: string }
 export interface Archive {
+  competition?: MatchManifest
   kind: FileKind
   launch: Launch
   seed: number
@@ -110,6 +117,29 @@ function validateLaunch(data: RecordBody) {
   )
   check(Array.isArray(bots), 'INVALID_CONTROLLERS')
   const count = integer(bots.length, 'players', 1, 16)
+  const extra = data.competition
+  if (extra !== undefined)
+    check(
+      data.kind === 'replay' &&
+        record(extra) &&
+        typeof extra.gameId === 'string' &&
+        typeof extra.roomId === 'string' &&
+        Array.isArray(extra.seats) &&
+        extra.seats.length === count &&
+        extra.seats.every(
+          (s, i) =>
+            record(s) &&
+            s.player === i + 1 &&
+            (s.bot ?? 'manual') === bots[i] &&
+            (!s.identity ||
+              (typeof s.identity.nickname === 'string' && typeof s.identity.username === 'string')) &&
+            (!s.selection ||
+              (s.selection.controllerId === s.bot &&
+                typeof s.selection.label === 'string' &&
+                hash(s.selection.version))),
+        ),
+      'INVALID_MATCH_MANIFEST',
+    )
   if (launch.options.seatIds !== undefined) {
     const ids = launch.options.seatIds.split(',').map(Number)
     check(ids.length === count && new Set(ids).size === count, 'INVALID_SEATS')
@@ -232,6 +262,7 @@ export function readRecord(text: string): Archive {
   const summary: Archive = {
     kind: data.kind,
     launch: data.launch,
+    ...(data.competition ? { competition: data.competition } : {}),
     first: snap.state.nextTick,
     end: data.end,
     seed: integer(snap.state.random.seed, 'seed', 0, 0xffffffff),

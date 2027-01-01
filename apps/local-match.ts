@@ -259,7 +259,7 @@ export function localMatch(
         tickRate: rules.tickRate,
       })
     },
-    recording(launch: Launch) {
+    recording(launch: Launch, competition?: Archive['competition']) {
       check(!film, 'READ_ONLY_SOURCE')
       const { start, batches, endTickExclusive, finalHash } = match.recording()
       return writeRecord({
@@ -274,6 +274,7 @@ export function localMatch(
         checks,
         finalHash,
         notes: data?.notes ?? null,
+        ...(competition ? { competition } : {}),
         tickRate: rules.tickRate,
       })
     },

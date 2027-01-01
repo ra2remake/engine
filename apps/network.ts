@@ -79,7 +79,34 @@ export interface CreateRoom {
   seatIds?: number[]
   settings: Record<string, Fields>
 }
+export interface Competitor {
+  username: string
+  nickname: string
+}
+export interface CompetitionBot {
+  controllerId: string
+  botId: string
+  version: string
+  api: string
+  label: string
+  author: Competitor
+}
+export interface Credentials {
+  seatTicket?: string
+  invitation?: { ticket: string; gameId: string; roomId: string; parentOrigin: string; focus: number }
+}
+export interface Extensions {
+  version: 1
+  identities: boolean
+  provider?: string
+  providerSaves?: false
+  spectator?: string
+}
 export interface RoomSeat extends SeatSettings {
+  seat?: number
+  entryId?: string
+  identity?: Competitor
+  selection?: CompetitionBot
   closed?: boolean
   confirmed?: boolean
   progress?: number
@@ -90,7 +117,18 @@ export interface RoomSeat extends SeatSettings {
   connected?: boolean
   ready?: boolean
 }
+export function seatName(seats: readonly RoomSeat[], player: number) {
+  const seat = seats[player - 1]
+  if (!seat?.identity) return seat?.selection?.label ?? seat?.user
+  const name = seat.identity.nickname || seat.identity.username
+  const duplicate = seats.some(
+    (s) => s !== seat && s.identity && (s.identity.nickname || s.identity.username) === name,
+  )
+  return duplicate ? name + '（' + seat.identity.username + '）' : name
+}
 export interface Room {
+  saveDisabled?: 'PRIVATE_MATCH_NO_SAVE' | 'BOT_SAVE_UNSUPPORTED'
+  gameId?: string
   id: string
   name: string
   host: string
@@ -133,7 +171,8 @@ export type FieldMessage =
   | { type: 'taunt'; clip: number }
 export type ClientMessage =
   | (FieldMessage & { room: string })
-  | ({ type: 'hello'; version: number; user: string } & Inventory)
+  | ({ type: 'hello'; version: number; user: string } & Inventory & Credentials)
+  | { type: 'catalog'; room: string; revision: number }
   | { type: 'create'; room: CreateRoom }
   | { type: 'join'; room: string; seat: number }
   | { type: 'configure'; room: CreateRoom; revision: number }
@@ -204,10 +243,12 @@ export type ServerMessage =
   | { type: 'taunt'; player: number; clip: number }
   | ({
       type: 'welcome'
+      extensions?: Extensions
       version: number
       user: string
       bots: Pick<BotType, 'owner' | 'id' | 'label' | 'preferred'>[]
     } & Inventory)
+  | { type: 'catalog'; room: string; revision: number; bots: CompetitionBot[] }
   | { type: 'rooms'; rooms: Room[] }
   | { type: 'room'; room: Room }
   | { type: 'left'; reason: string }
