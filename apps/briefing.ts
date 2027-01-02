@@ -70,6 +70,9 @@ export function briefing(rules: ReadRules) {
       )
       .map(({ x, y, type }) => ({ x, y, type })),
     minerals: (match?.fields ?? []).map(({ x, y }) => ({ x, y })),
+    // The columns are fixed map features. Never expose the next spawn,
+    // the current stock or an occupant from outside the player's survey.
+    oreVents: match?.grow && strategy?.mineDelay ? match.mines.map(({ x, y }) => ({ x, y })) : [],
   }
 }
 export type Briefing = ReturnType<typeof briefing>
